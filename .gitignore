@@ -1,0 +1,12 @@
+# Built binaries
+/gofs
+/gofs-bin
+*.exe
+
+# Go
+/vendor/
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
