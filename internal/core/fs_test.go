@@ -12,15 +12,26 @@ import (
 	"time"
 
 	"gofs/internal/core"
+	"gofs/internal/storage"
 )
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
+func newTestFS(t *testing.T) *core.FS {
+	t.Helper()
+	var backend storage.Backend = storage.NewMemBackend()
+	fs, err := core.NewFS(backend)
+	if err != nil {
+		t.Fatalf("NewFS: %v", err)
+	}
+	return fs
+}
+
 func setup(t *testing.T) *core.FS {
 	t.Helper()
-	fs := core.NewFS()
+	fs := newTestFS(t)
 	hello, err := fs.CreateFile(fs.Root(), "hello", 0o644)
 	if err != nil {
 		t.Fatalf("setup(): %v", err)
@@ -30,6 +41,15 @@ func setup(t *testing.T) *core.FS {
 		t.Fatalf("setup(): %v", err)
 	}
 	return fs
+}
+
+func mustAttrs(t *testing.T, fs *core.FS, node *core.Node) core.Attrs {
+	t.Helper()
+	attrs, err := fs.Attrs(node)
+	if err != nil {
+		t.Fatalf("Attrs: %v", err)
+	}
+	return attrs
 }
 
 func createFile(t *testing.T, fs *core.FS, dir *core.Node, name string, mode os.FileMode) *core.Node {
@@ -60,7 +80,7 @@ func TestFS_NewFS_Root(t *testing.T) {
 		t.Fatal("Root() returned nil")
 	}
 
-	attrs := fs.Attrs(root)
+	attrs := mustAttrs(t, fs, root)
 
 	if attrs.Inode != 1 {
 		t.Errorf("root inode: got %d, want 1", attrs.Inode)
@@ -68,8 +88,8 @@ func TestFS_NewFS_Root(t *testing.T) {
 	if !attrs.Mode.IsDir() {
 		t.Errorf("root mode: got %v, want directory", attrs.Mode)
 	}
-	if attrs.Mode.Perm() != os.FileMode(0o555) {
-		t.Errorf("root perm: got %04o, want 0555", attrs.Mode.Perm())
+	if attrs.Mode.Perm() != os.FileMode(0o755) {
+		t.Errorf("root perm: got %04o, want 0o755", attrs.Mode.Perm())
 	}
 
 	entries, err := fs.ReadDir(root)
@@ -90,7 +110,7 @@ func TestFS_Attrs_File(t *testing.T) {
 		t.Fatalf("Lookup(hello): %v", err)
 	}
 
-	attrs := fs.Attrs(file)
+	attrs := mustAttrs(t, fs, file)
 
 	want := uint64(len("hello, world\n"))
 	if attrs.Size != want {
@@ -112,14 +132,14 @@ func TestFS_Attrs_Size(t *testing.T) {
 	root := fs.Root()
 	f := createFile(t, fs, root, "f", 0o644)
 
-	if attrs := fs.Attrs(f); attrs.Size != 0 {
+	if attrs := mustAttrs(t, fs, f); attrs.Size != 0 {
 		t.Errorf("new file size: got %d, want 0", attrs.Size)
 	}
 
 	if err := fs.WriteFile(f, []byte("hello")); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	if attrs := fs.Attrs(f); attrs.Size != 5 {
+	if attrs := mustAttrs(t, fs, f); attrs.Size != 5 {
 		t.Errorf("after write size: got %d, want 5", attrs.Size)
 	}
 }
@@ -129,7 +149,7 @@ func TestFS_Attrs_DirSize(t *testing.T) {
 	root := fs.Root()
 	dir := createDir(t, fs, root, "subdir")
 
-	attrs := fs.Attrs(dir)
+	attrs := mustAttrs(t, fs, dir)
 	if attrs.Size == 0 {
 		t.Fatalf("directory size: got 0, want non-zero")
 	}
@@ -240,7 +260,7 @@ func TestFS_ReadFileAt_Partial(t *testing.T) {
 	file, _ := fs.Lookup(fs.Root(), "hello")
 
 	dst := make([]byte, 5)
-	n, err := fs.ReadFileAt(file, 0, 5, dst)
+	n, err := fs.ReadFileAt(file, 0, dst)
 	if err != nil {
 		t.Fatalf("ReadFileAt: %v", err)
 	}
@@ -257,7 +277,7 @@ func TestFS_ReadFileAt_Offset(t *testing.T) {
 	file, _ := fs.Lookup(fs.Root(), "hello")
 
 	dst := make([]byte, 5)
-	n, err := fs.ReadFileAt(file, 7, 5, dst)
+	n, err := fs.ReadFileAt(file, 7, dst)
 	if err != nil {
 		t.Fatalf("ReadFileAt: %v", err)
 	}
@@ -271,10 +291,10 @@ func TestFS_ReadFileAt_EOF(t *testing.T) {
 	// A read at or past EOF must return 0 bytes, not an error.
 	fs := setup(t)
 	file, _ := fs.Lookup(fs.Root(), "hello")
-	size := int64(len("hello, world\n"))
+	size := uint64(len("hello, world\n"))
 
 	dst := make([]byte, 10)
-	n, err := fs.ReadFileAt(file, size, 10, dst)
+	n, err := fs.ReadFileAt(file, size, dst)
 	if err != nil {
 		t.Fatalf("ReadFileAt at EOF: %v", err)
 	}
@@ -287,7 +307,7 @@ func TestFS_ReadFileAt_NotFile(t *testing.T) {
 	fs := setup(t)
 	dst := make([]byte, 10)
 
-	_, err := fs.ReadFileAt(fs.Root(), 0, 10, dst)
+	_, err := fs.ReadFileAt(fs.Root(), 0, dst)
 	if !errors.Is(err, core.ErrNotFile) {
 		t.Errorf("ReadFileAt on dir: got %v, want ErrNotFile", err)
 	}
@@ -302,7 +322,7 @@ func TestFS_CreateFile(t *testing.T) {
 		t.Fatalf("CreateFile: %v", err)
 	}
 
-	attrs := fs.Attrs(node)
+	attrs := mustAttrs(t, fs, node)
 	if attrs.Mode.Perm() != 0o644 {
 		t.Errorf("mode: got %04o, want 0644", attrs.Mode.Perm())
 	}
@@ -363,7 +383,7 @@ func TestFS_CreateDir(t *testing.T) {
 		t.Fatalf("CreateDir: %v", err)
 	}
 
-	attrs := fs.Attrs(node)
+	attrs := mustAttrs(t, fs, node)
 	if !attrs.Mode.IsDir() {
 		t.Errorf("CreateDir: got mode %v, want directory", attrs.Mode)
 	}
@@ -386,7 +406,7 @@ func TestFS_MkDir(t *testing.T) {
 		t.Fatalf("MkDir: %v", err)
 	}
 
-	attrs := fs.Attrs(node)
+	attrs := mustAttrs(t, fs, node)
 	if !attrs.Mode.IsDir() {
 		t.Errorf("MkDir: got mode %v, want directory", attrs.Mode)
 	}
@@ -425,7 +445,7 @@ func TestFS_WriteFile(t *testing.T) {
 	fs := setup(t)
 	f := createFile(t, fs, fs.Root(), "f", 0o644)
 
-	before := fs.Attrs(f).Mtime
+	before := mustAttrs(t, fs, f).Mtime
 	time.Sleep(time.Millisecond) // ensure mtime changes
 
 	if err := fs.WriteFile(f, []byte("hello")); err != nil {
@@ -436,7 +456,7 @@ func TestFS_WriteFile(t *testing.T) {
 	if !bytes.Equal(data, []byte("hello")) {
 		t.Errorf("after WriteFile: got %q, want %q", data, "hello")
 	}
-	if !fs.Attrs(f).Mtime.After(before) {
+	if !mustAttrs(t, fs, f).Mtime.After(before) {
 		t.Error("WriteFile did not update mtime")
 	}
 }
@@ -533,7 +553,8 @@ func TestFS_SetMode(t *testing.T) {
 	if err := fs.SetMode(f, 0o600); err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
-	if perm := fs.Attrs(f).Mode.Perm(); perm != 0o600 {
+	attrs := mustAttrs(t, fs, f)
+	if perm := attrs.Mode.Perm(); perm != 0o600 {
 		t.Errorf("SetMode: got %04o, want 0600", perm)
 	}
 }
@@ -556,7 +577,7 @@ func TestFS_SetOwner(t *testing.T) {
 	if err := fs.SetOwner(f, 1000, 1000); err != nil {
 		t.Fatalf("SetOwner: %v", err)
 	}
-	attrs := fs.Attrs(f)
+	attrs := mustAttrs(t, fs, f)
 	if attrs.Uid != 1000 || attrs.Gid != 1000 {
 		t.Errorf("SetOwner: got uid=%d gid=%d, want 1000/1000", attrs.Uid, attrs.Gid)
 	}
@@ -570,8 +591,9 @@ func TestFS_SetMTime(t *testing.T) {
 	if err := fs.SetMTime(f, ts); err != nil {
 		t.Fatalf("SetMTime: %v", err)
 	}
-	if got := fs.Attrs(f).Mtime; !got.Equal(ts) {
-		t.Errorf("SetMTime: got %v, want %v", got, ts)
+	attrs := mustAttrs(t, fs, f)
+	if !attrs.Mtime.Equal(ts) {
+		t.Errorf("SetMTime: got %v, want %v", attrs.Mtime, ts)
 	}
 }
 
@@ -583,8 +605,9 @@ func TestFS_SetATime(t *testing.T) {
 	if err := fs.SetATime(f, ts); err != nil {
 		t.Fatalf("SetATime: %v", err)
 	}
-	if got := fs.Attrs(f).Atime; !got.Equal(ts) {
-		t.Errorf("SetATime: got %v, want %v", got, ts)
+	attrs := mustAttrs(t, fs, f)
+	if !attrs.Atime.Equal(ts) {
+		t.Errorf("SetATime: got %v, want %v", attrs.Atime, ts)
 	}
 }
 
@@ -630,23 +653,15 @@ func TestFS_RemoveFile_IsDir(t *testing.T) {
 }
 
 func TestFS_RemoveDir(t *testing.T) {
-	// NOTE: RemoveDir currently has a bug — it checks node.parent == nil
-	// on the PARENT directory, not the child. This prevents removing any
-	// directory that is a direct child of root (because root.parent == nil).
-	// The test below works around the bug by nesting one level deeper.
-	// Fix: remove the `node.parent == nil` guard from RemoveDir entirely.
 	fs := setup(t)
 	root := fs.Root()
+	createDir(t, fs, root, "sub")
 
-	// Create root/outer/inner — remove inner (parent is outer, not root).
-	outer := createDir(t, fs, root, "outer")
-	createDir(t, fs, outer, "inner")
-
-	if err := fs.RemoveDir(outer, "inner"); err != nil {
+	if err := fs.RemoveDir(root, "sub"); err != nil {
 		t.Fatalf("RemoveDir: %v", err)
 	}
 
-	_, err := fs.Lookup(outer, "inner")
+	_, err := fs.Lookup(root, "sub")
 	if !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("after RemoveDir: Lookup got %v, want ErrNotFound", err)
 	}
@@ -658,16 +673,10 @@ func TestFS_RemoveDir_NotEmpty(t *testing.T) {
 	sub := createDir(t, fs, root, "sub")
 	createFile(t, fs, sub, "child.txt", 0o644)
 
-	// Use a nested parent to avoid the node.parent == nil bug.
-	outer := createDir(t, fs, root, "outer")
-	inner := createDir(t, fs, outer, "inner")
-	createFile(t, fs, inner, "f", 0o644)
-
-	err := fs.RemoveDir(outer, "inner")
+	err := fs.RemoveDir(root, "sub")
 	if !errors.Is(err, core.ErrNotEmpty) {
 		t.Errorf("RemoveDir non-empty: got %v, want ErrNotEmpty", err)
 	}
-	_ = sub // used above
 }
 
 func TestFS_RemoveDir_NotFound(t *testing.T) {
@@ -813,11 +822,20 @@ func TestNode_IsDir(t *testing.T) {
 	root := fs.Root()
 	file, _ := fs.Lookup(root, "hello")
 
-	if !root.IsDir() {
-		t.Error("root.IsDir() = false, want true")
+	isDir, err := fs.IsDir(root)
+	if err != nil {
+		t.Fatalf("IsDir(root): %v", err)
 	}
-	if file.IsDir() {
-		t.Error("file.IsDir() = true, want false")
+	if !isDir {
+		t.Error("IsDir(root) = false, want true")
+	}
+
+	isDir, err = fs.IsDir(file)
+	if err != nil {
+		t.Fatalf("IsDir(file): %v", err)
+	}
+	if isDir {
+		t.Error("IsDir(file) = true, want false")
 	}
 }
 
@@ -826,11 +844,20 @@ func TestNode_IsFile(t *testing.T) {
 	root := fs.Root()
 	file, _ := fs.Lookup(root, "hello")
 
-	if root.IsFile() {
-		t.Error("root.IsFile() = true, want false")
+	isFile, err := fs.IsFile(root)
+	if err != nil {
+		t.Fatalf("IsFile(root): %v", err)
 	}
-	if !file.IsFile() {
-		t.Error("file.IsFile() = false, want true")
+	if isFile {
+		t.Error("IsFile(root) = true, want false")
+	}
+
+	isFile, err = fs.IsFile(file)
+	if err != nil {
+		t.Fatalf("IsFile(file): %v", err)
+	}
+	if !isFile {
+		t.Error("IsFile(file) = false, want true")
 	}
 }
 

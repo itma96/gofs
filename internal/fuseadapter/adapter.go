@@ -3,7 +3,7 @@ package fuseadapter
 import (
 	"context"
 	"gofs/internal/core"
-	"gofs/internal/util"
+	"gofs/internal/storage"
 	"os"
 	"syscall"
 
@@ -62,33 +62,40 @@ var _ fs.NodeOpener = Dir{}
 var _ fs.NodeGetattrer = Dir{}
 var _ fs.NodeSetattrer = Dir{}
 var _ fs.NodeStringLookuper = Dir{}
+var _ fs.HandleReadDirAller = DirHandle{}
 
 var _ fs.NodeGetattrer = File{}
 var _ fs.NodeSetattrer = File{}
 var _ fs.NodeOpener = File{}
-
-var _ fs.HandleReadDirAller = DirHandle{}
-
 var _ fs.HandleReader = FileHandle{}
 var _ fs.HandleWriter = FileHandle{}
 var _ fs.HandleReadAller = FileHandle{}
 
-func NewAdapter(fs *core.FS) *Adapter {
+// NewAdapter wraps coreFS in a FUSE adapter.
+// If coreFS is nil, it creates a new in-memory filesystem.
+func NewAdapter(fs *core.FS) (*Adapter, error) {
 	if fs == nil {
-		fs = core.NewFS()
+		var err error
+		var backend storage.Backend = storage.NewMemBackend()
+		fs, err = core.NewFS(backend)
+		if err != nil {
+			return &Adapter{}, err
+		}
 	}
-	return &Adapter{fs: fs}
+	return &Adapter{fs: fs}, nil
 }
 
 // Root returns the root directory of the filesystem.
 func (a *Adapter) Root() (fs.Node, error) { return Dir{n: a.fs.Root(), fs: a.fs}, nil }
 
-// Attr reports this node's metadata. `getattr` is the single most-called
-// operation — the kernel asks for it constantly to validate its caches. The
-// os.ModeDir bit is what tells the kernel "treat this node as a directory".
-// (fs.Node interface)
+// Attr populates a with this directory's metadata.
+// Implements fs.Node.
 func (d Dir) Attr(ctx context.Context, a *fuse.Attr) error {
-	attrs := d.fs.Attrs(d.n)
+	attrs, err := d.fs.Attrs(d.n)
+	if err != nil {
+		return MapErr(err)
+	}
+
 	a.Inode = attrs.Inode
 	a.Mode = attrs.Mode
 	a.Nlink = attrs.Nlink
@@ -102,47 +109,43 @@ func (d Dir) Attr(ctx context.Context, a *fuse.Attr) error {
 	return nil
 }
 
-// Create creates a new file or directory within this directory.
-// The kernel calls this when you do `open("newfile", O_CREAT|O_RDWR)` or `mkdir("newdir")`.
-// The kernel expects you to return a handle to the new file/directory, which it will use for subsequent read/write operations on that file/directory.
-// (fs.NodeCreater interface)
+// Create creates a file or directory named req.Name inside d.
+// Implements fs.NodeCreater.
 func (d Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (fs.Node, fs.Handle, error) {
 	if req.Mode&os.ModeDir != 0 { // it's a directory
 		newNode, err := d.fs.CreateDir(d.n, req.Name, req.Mode)
 		if err != nil {
-			return nil, nil, util.MapErr(err)
+			return nil, nil, MapErr(err)
 		}
 		return Dir{n: newNode, fs: d.fs}, DirHandle{n: newNode, fs: d.fs}, nil
+	} else { // it's a file
+		newNode, err := d.fs.CreateFile(d.n, req.Name, req.Mode)
+		if err != nil {
+			return nil, nil, MapErr(err)
+		}
+		return File{n: newNode, fs: d.fs}, FileHandle{n: newNode, fs: d.fs, Flags: req.Flags}, nil
 	}
-
-	newNode, err := d.fs.CreateFile(d.n, req.Name, req.Mode)
-	if err != nil {
-		return nil, nil, util.MapErr(err)
-	}
-	return File{n: newNode, fs: d.fs}, FileHandle{n: newNode, fs: d.fs, Flags: req.Flags}, nil
 }
 
-// Remove deletes a file or directory from this directory.
-// The kernel calls this when you do `rm("name")` or `rmdir("name")`.
-// (fs.NodeRemover interface)
+// Remove deletes the file or directory named req.Name from d.
+// Implements fs.NodeRemover.
 func (d Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {
 	if req.Dir { // it's a directory
 		err := d.fs.RemoveDir(d.n, req.Name)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	} else {
 		err := d.fs.RemoveFile(d.n, req.Name)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
 	return nil
 }
 
-// Rename moves a file or directory from this directory to another directory.
-// The kernel calls this when you do `mv("oldname", "newdir/newname")`.
-// (fs.NodeRenamer interface)
+// Rename moves req.OldName from d to newDir/req.NewName.
+// Implements fs.NodeRenamer.
 func (d Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fs.Node) error {
 	targetDir, ok := newDir.(Dir)
 	if !ok {
@@ -150,32 +153,35 @@ func (d Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fs.Node
 	}
 	err := d.fs.Rename(d.n, req.OldName, targetDir.n, req.NewName)
 	if err != nil {
-		return util.MapErr(err)
+		return MapErr(err)
 	}
 	return nil
 }
 
-// Mkdir creates a new directory within this directory.
-// The kernel calls this when you do `mkdir("newdir")`.
-// (fs.NodeMkdirer interface)
+// Mkdir creates a directory named req.Name inside d.
+// Implements fs.NodeMkdirer.
 func (d Dir) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node, error) {
 	newDir, err := d.fs.MkDir(d.n, req.Name, req.Mode)
 	if err != nil {
-		return nil, util.MapErr(err)
+		return nil, MapErr(err)
 	}
 	return Dir{n: newDir, fs: d.fs}, nil
 }
 
+// Open opens d and returns a DirHandle.
+// Implements fs.NodeOpener.
 func (d Dir) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
 	return DirHandle{n: d.n, fs: d.fs}, nil
 }
 
-// Getattr reports this node's metadata. `getattr` is the single most-called
-// operation — the kernel asks for it constantly to validate its caches. The
-// os.ModeDir bit is what tells the kernel "treat this node as a directory".
-// (fs.Node interface)
+// Getattr populates resp with this directory's metadata.
+// Implements fs.NodeGetattrer.
 func (d Dir) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.GetattrResponse) error {
-	attrs := d.fs.Attrs(d.n)
+	attrs, err := d.fs.Attrs(d.n)
+	if err != nil {
+		return MapErr(err)
+	}
+
 	resp.Attr.Inode = attrs.Inode
 	resp.Attr.Mode = attrs.Mode
 	resp.Attr.Size = attrs.Size
@@ -189,43 +195,49 @@ func (d Dir) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.G
 	return nil
 }
 
-// Setattr changes this node's metadata.
-// The kernel calls this when you do `chmod` or `chown` or `truncate`.
-// (fs.NodeSetattrer interface)
+// Setattr applies the attribute changes in req to this directory.
+// Implements fs.NodeSetattrer.
 func (d Dir) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
-	attrs := d.fs.Attrs(d.n)
+	attrs, err := d.fs.Attrs(d.n)
+	if err != nil {
+		return MapErr(err)
+	}
+
 	if req.Valid.Mode() {
 		err := d.fs.SetMode(d.n, req.Mode)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
 	if req.Valid.Uid() {
 		err := d.fs.SetOwner(d.n, req.Uid, attrs.Gid)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
 	if req.Valid.Gid() {
 		err := d.fs.SetOwner(d.n, attrs.Uid, req.Gid)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
 	if req.Valid.Mtime() {
 		err := d.fs.SetMTime(d.n, req.Mtime)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
 	if req.Valid.Atime() {
 		err := d.fs.SetATime(d.n, req.Atime)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
 
-	attrs = d.fs.Attrs(d.n) // re-read attrs after mutations
+	attrs, err = d.fs.Attrs(d.n) // re-read attrs after mutations
+	if err != nil {
+		return MapErr(err)
+	}
 
 	resp.Attr.Inode = attrs.Inode
 	resp.Attr.Mode = attrs.Mode
@@ -239,17 +251,19 @@ func (d Dir) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.S
 	return nil
 }
 
-// Lookup resolves ONE path component within this directory. This is the
-// "walk the directory table" step of path resolution. Returning ENOENT is how
-// you say "there is no such name here".
-// (fs.NodeStringLookuper interface)
+// Lookup resolves one path component name within d.
+// Implements fs.NodeStringLookuper.
 func (d Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {
 	found, err := d.fs.Lookup(d.n, name)
 	if err != nil {
-		return nil, util.MapErr(err)
+		return nil, MapErr(err)
 	}
 
-	attrs := d.fs.Attrs(found)
+	attrs, err := d.fs.Attrs(found)
+	if err != nil {
+		return nil, MapErr(err)
+	}
+
 	switch attrs.Mode & os.ModeType {
 	case os.ModeDir:
 		return Dir{n: found, fs: d.fs}, nil
@@ -259,12 +273,14 @@ func (d Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {
 
 }
 
-// Attr reports this node's metadata. `getattr` is the single most-called
-// operation — the kernel asks for it constantly to validate its caches. The
-// os.ModeDir bit is what tells the kernel "treat this node as a directory".
-// (fs.Node interface)
+// Attr populates a with this file's metadata.
+// Implements fs.Node.
 func (f File) Attr(ctx context.Context, a *fuse.Attr) error {
-	attrs := f.fs.Attrs(f.n)
+	attrs, err := f.fs.Attrs(f.n)
+	if err != nil {
+		return MapErr(err)
+	}
+
 	a.Inode = attrs.Inode
 	a.Mode = attrs.Mode
 	a.Nlink = attrs.Nlink
@@ -278,12 +294,14 @@ func (f File) Attr(ctx context.Context, a *fuse.Attr) error {
 	return nil
 }
 
-// Getattr reports this node's metadata. `getattr` is the single most-called
-// operation — the kernel asks for it constantly to validate its caches. The
-// os.ModeDir bit is what tells the kernel "treat this node as a directory".
-// (fs.Node interface)
+// Getattr populates resp with this file's metadata.
+// Implements fs.NodeGetattrer.
 func (f File) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.GetattrResponse) error {
-	attrs := f.fs.Attrs(f.n)
+	attrs, err := f.fs.Attrs(f.n)
+	if err != nil {
+		return MapErr(err)
+	}
+
 	resp.Attr.Inode = attrs.Inode
 	resp.Attr.Mode = attrs.Mode
 	resp.Attr.Size = attrs.Size
@@ -297,49 +315,58 @@ func (f File) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.
 	return nil
 }
 
-// Setattr changes this node's metadata.
-// The kernel calls this when you do `chmod` or `chown` or `truncate`.
-// (fs.NodeSetattrer interface)
+// Setattr applies the attribute changes in req to this file.
+// Implements fs.NodeSetattrer.
 func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
-	attrs := f.fs.Attrs(f.n)
+	attrs, err := f.fs.Attrs(f.n)
+	if err != nil {
+		return MapErr(err)
+	}
 	if req.Valid.Mode() {
 		err := f.fs.SetMode(f.n, req.Mode)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
+	attrs, err = f.fs.Attrs(f.n) // re-read attrs after mutations
 	if req.Valid.Uid() {
 		err := f.fs.SetOwner(f.n, req.Uid, attrs.Gid)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
+	attrs, err = f.fs.Attrs(f.n) // re-read attrs after mutations
 	if req.Valid.Gid() {
 		err := f.fs.SetOwner(f.n, attrs.Uid, req.Gid)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
+	attrs, err = f.fs.Attrs(f.n) // re-read attrs after mutations
 	if req.Valid.Mtime() {
 		err := f.fs.SetMTime(f.n, req.Mtime)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
+	attrs, err = f.fs.Attrs(f.n) // re-read attrs after mutations
 	if req.Valid.Atime() {
 		err := f.fs.SetATime(f.n, req.Atime)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
+	attrs, err = f.fs.Attrs(f.n) // re-read attrs after mutations
 	if req.Valid.Size() {
-		err := f.fs.SetSize(f.n, req.Size)
+		err := f.fs.TruncateFile(f.n, req.Size)
 		if err != nil {
-			return util.MapErr(err)
+			return MapErr(err)
 		}
 	}
-
-	attrs = f.fs.Attrs(f.n) // re-read attrs after mutations
+	attrs, err = f.fs.Attrs(f.n) // re-read attrs after mutations
+	if err != nil {
+		return MapErr(err)
+	}
 
 	resp.Attr.Inode = attrs.Inode
 	resp.Attr.Mode = attrs.Mode
@@ -353,21 +380,19 @@ func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.
 	return nil
 }
 
-// Open opens this file and returns a handle.
-// The kernel calls this when you do `open("file", O_RDWR)` or similar.
-// (fs.NodeOpener interface)
+// Open opens f and returns a FileHandle.
+// Implements fs.NodeOpener.
 func (f File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
 	return FileHandle{n: f.n, fs: f.fs, Flags: req.Flags}, nil
 }
 
-// ReadDirAll lists this directory's entries — it's what backs `ls`. Note we
-// don't list "." or ".."; the kernel synthesizes those.
-// (fs.HandleReadDirAller interface)
+// ReadDirAll returns all entries in this directory.
+// Implements fs.HandleReadDirAller.
 func (dh DirHandle) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	var entries []fuse.Dirent
 	contents, err := dh.fs.ReadDir(dh.n)
 	if err != nil {
-		return nil, util.MapErr(err)
+		return nil, MapErr(err)
 	}
 
 	for _, entry := range contents {
@@ -387,35 +412,59 @@ func (dh DirHandle) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	return entries, nil
 }
 
-// Read return a chunk of the file's contents, starting at the given offset.
-// (fs.HandleReader interface)
+// Read returns a chunk of the file's contents starting at req.Offset.
+// Implements fs.HandleReader.
 func (fh FileHandle) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {
-	n, err := fh.fs.ReadFileAt(fh.n, req.Offset, int64(req.Size), resp.Data)
+	n, err := fh.fs.ReadFileAt(fh.n, uint64(req.Offset), resp.Data)
 	if err != nil {
-		return util.MapErr(err)
+		return MapErr(err)
 	}
 	resp.Data = resp.Data[:n]
 	return nil
 }
 
-// Write writes a chunk of data to the file, starting at the given offset.
-// (fs.HandleWriter interface)
+// Write writes req.Data into the file starting at req.Offset.
+// Implements fs.HandleWriter.
 func (fh FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
-	n, err := fh.fs.WriteFileAt(fh.n, req.Offset, req.Data)
+	n, err := fh.fs.WriteFileAt(fh.n, uint64(req.Offset), req.Data)
 	if err != nil {
-		return util.MapErr(err)
+		return MapErr(err)
 	}
 	resp.Size = n
 	return nil
 }
 
-// ReadAll returns the file's entire contents. For small files bazil lets you
-// implement this instead of the lower-level Read(offset, size)
-// (fs.HandleReadAller interface)
+// ReadAll returns the file's entire contents.
+// Implements fs.HandleReadAller.
 func (fh FileHandle) ReadAll(ctx context.Context) ([]byte, error) {
 	data, err := fh.fs.ReadFile(fh.n)
 	if err != nil {
-		return nil, util.MapErr(err)
+		return nil, MapErr(err)
 	}
 	return data, nil
+}
+
+// MapErr converts an error from the core filesystem into a syscall.Errno
+// that bazil can return to the kernel.
+func MapErr(err error) error {
+	switch err {
+	case core.ErrNotFound:
+		return syscall.ENOENT
+	case core.ErrNotEmpty:
+		return syscall.ENOTEMPTY
+	case core.ErrNotDir:
+		return syscall.ENOTDIR
+	case core.ErrIsDir:
+		return syscall.EISDIR
+	case core.ErrExists:
+		return syscall.EEXIST
+	case core.ErrNotFile:
+		return syscall.EISDIR
+	case core.ErrInvalidOp:
+		return syscall.EPERM
+	case core.ErrInvalidVal:
+		return syscall.EINVAL
+	default:
+		return syscall.EIO // generic "I/O error" for unexpected errors
+	}
 }

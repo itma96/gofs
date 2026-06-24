@@ -22,7 +22,10 @@ import (
 
 func setup(t *testing.T) (*fuseadapter.Adapter, fs.Node) {
 	t.Helper()
-	a := fuseadapter.NewAdapter(nil)
+	a, err := fuseadapter.NewAdapter(nil)
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
 	root, err := a.Root()
 	if err != nil {
 		t.Fatalf("Adapter.Root() unexpected error: %v", err)
@@ -46,8 +49,8 @@ func TestAdapter_Root_Attr(t *testing.T) {
 	if !a.Mode.IsDir() {
 		t.Errorf("Attr.Mode: got %v, want a directory", a.Mode)
 	}
-	if a.Mode.Perm() != os.FileMode(0o555) {
-		t.Errorf("Attr.Mode.Perm(): got %04o, want 0555", a.Mode.Perm())
+	if a.Mode.Perm() != os.FileMode(0o755) {
+		t.Errorf("Attr.Mode.Perm(): got %04o, want 0o755", a.Mode.Perm())
 	}
 	if a.Size == 0 {
 		t.Errorf("Attr.Size: got %d, want non-zero directory size", a.Size)

@@ -1,21 +1,11 @@
-// MILESTONE 0: a single hard-coded file named "hello" living at the root of
-// the mount. The point of this milestone is to learn the *mount lifecycle*
-// and the handful of operations the kernel calls — not storage.
-//
-// Everything is intentionally in one file. There is no real logic to separate
-// yet, so the layered architecture (core / storage / fuseadapter) waits until
-// milestone 1, when write support gives us something worth abstracting.
-//
-// How FUSE works, in one breath: when a program runs `ls /mnt/gofs`, the
-// kernel turns that into FUSE requests, hands them to this process over
-// /dev/fuse, we answer them in Go, and the kernel relays our answers back to
-// `ls`. We never touch a disk block — we just answer questions.
 package main
 
 import (
 	"flag"
 	"gofs/internal/core"
 	"gofs/internal/fuseadapter"
+	"gofs/internal/logging"
+	"gofs/internal/storage"
 	"log"
 	"os"
 	"os/signal"
@@ -27,22 +17,53 @@ import (
 
 func main() {
 	log.SetFlags(0)
+
+	mountpoint := flag.String("mountpoint", "", "path to the FUSE mount point")
+	backendType := flag.String("backend", "", "storage backend: mem or block")
+	logFile := flag.String("logfile", "", "path to the log file")
 	flag.Parse()
 
-	mountpoint := flag.Arg(0)
-	if mountpoint == "" {
-		log.Fatalf("usage: %s <mountpoint>\n  e.g. %s /tmp/gofs", os.Args[0], os.Args[0])
+	if *mountpoint == "" || *backendType == "" {
+		log.Fatalf("usage: %s --mountpoint <path> --backend mem|block", os.Args[0])
+	}
+
+	// initialize logging
+	if err := logging.InitLoggers(*logFile); err != nil {
+		log.Fatalf("initialize loggers failed: %v", err)
+	}
+
+	// initialize backend
+	var backend storage.Backend
+	switch *backendType {
+	case "mem":
+		backend = storage.NewMemBackend()
+	case "block":
+		//todo
+	default:
+		log.Fatalf("unknown backend type %s", *backendType)
+	}
+
+	// initialize filesystem
+	filesystem, err := core.NewFS(backend)
+	if err != nil {
+		log.Fatalf("initialize filesystem failed: %v", err)
+	}
+
+	// create fuse adapter
+	adapter, err := fuseadapter.NewAdapter(filesystem)
+	if err != nil {
+		log.Fatalf("initialize adapter failed: %v", err)
 	}
 
 	// Ask the kernel to create a FUSE mount at `mountpoint`.
 	conn, err := fuse.Mount(
-		mountpoint,
+		*mountpoint,
 		fuse.FSName("gofs"), // appears in `mount` / `df` output
 		fuse.Subtype("gofs"),
 		// fuse.ReadOnly(),
 	)
 	if err != nil {
-		log.Fatalf("mount %s: %v", mountpoint, err)
+		log.Fatalf("mount %s: %v", *mountpoint, err)
 	}
 	defer conn.Close()
 
@@ -52,19 +73,13 @@ func main() {
 	go func() {
 		<-sig
 		log.Println("\nbye!")
-		if err := fuse.Unmount(mountpoint); err != nil {
+		if err := fuse.Unmount(*mountpoint); err != nil {
 			log.Printf("unmount failed: %v", err)
 		}
 	}()
 
-	log.Printf("gofs mounted at %s", mountpoint)
-	log.Printf("press Ctrl-C to unmount")
-
-	// initialize filesystem
-	filesystem := core.NewFS()
-
-	// create fuse adapter
-	adapter := fuseadapter.NewAdapter(filesystem)
+	log.Printf("gofs mounted at %s", *mountpoint)
+	log.Printf("press Ctrl-C to unmount...")
 
 	// Serve FUSE requests until the filesystem is unmounted. Blocks.
 	if err := fs.Serve(conn, adapter); err != nil {

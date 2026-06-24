@@ -3,18 +3,16 @@
 # Run from WSL:  bash scripts/verify.sh
 set -u
 
-PROJ="/home/andrei/workspace/gofs"
-BIN="/tmp/gofs-bin"
+BIN="./gofs"
 MNT="/tmp/gofs"
-
-echo "=== build ==="
-( cd "$PROJ" && go build -o "$BIN" ./cmd/gofs ) && echo "OK!" || { echo "build FAILED"; exit 1; }
+LOG="gofs.log"
 
 mkdir -p "$MNT"
 fusermount -u "$MNT" 2>/dev/null || true   # clear any stale mount
+rm -rf "${MNT:?}"/* 2>/dev/null || true    # clear any artifacts from a previous failed run
 
-echo "=== mount (background) ==="
-"$BIN" "$MNT" >/tmp/gofs.log 2>&1 &
+echo "=== mount ==="
+"$BIN" --mountpoint "$MNT" --backend "mem" > "$LOG" 2>&1 &
 PID=$!
 if [ $? -eq 0 ]; then
   echo "OK!"
@@ -75,5 +73,8 @@ ls "$MNT/world"
 
 echo "=== unmount ==="
 fusermount -u "$MNT" && echo "OK!" || { echo "unmount FAILED"; exit 1; }
+
+echo "=== cleanup ==="
+rm -rf "${MNT:?}"/* 2>/dev/null && echo "OK!" || { echo "cleanup FAILED"; exit 1; }
 
 wait "$PID" 2>/dev/null

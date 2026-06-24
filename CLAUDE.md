@@ -33,17 +33,26 @@ milestone at a time.
 
 ## Build / run / test
 
+A **`Makefile`** at the repo root wraps the common tasks — prefer it:
+
 ```bash
 cd /home/andrei/workspace/gofs
-go build -o /tmp/gofs-bin ./cmd/gofs                # build the Linux binary
-mkdir -p /tmp/gofs && /tmp/gofs-bin /tmp/gofs       # mount (blocks); Ctrl-C to unmount
-
-# in another shell:  ls -l /tmp/gofs  &&  cat /tmp/gofs/hello
+make check     # pre-commit gate: fmt -> vet -> race (run this before claiming green)
+make test      # go test ./...  (cached; runs every package from the root)
+make race      # go test -race ./...
+make build     # compile ./gofs
+make verify    # one-shot build + mount + smoke test (wraps scripts/verify.sh)
 ```
+
+Mount manually after `make build` (blocks until Ctrl-C):
 
 ```bash
-bash scripts/verify.sh                            # one-shot: build + mount + smoke test
+./gofs --mountpoint /tmp/gofs --backend mem
 ```
+
+Full target list and the equivalent raw `go` commands are in `README.md`.
+Note `make build` outputs the binary as `./gofs` in the repo root (not
+`/tmp/gofs-bin`); `scripts/verify.sh` runs it as `./gofs`.
 
 ## Architecture
 

@@ -1,9 +1,9 @@
 package core
 
 import (
+	"gofs/internal/storage"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -18,9 +18,9 @@ import (
 // root node and manage the inode counter and mutex. In a real filesystem, it would also
 // manage the on-disk data structures and free space.
 type FS struct {
-	root    *Node
-	counter atomic.Uint64
 	mu      sync.RWMutex
+	root    *Node
+	backend storage.Backend
 }
 
 // Node represents a file or directory.
@@ -29,14 +29,14 @@ type FS struct {
 // In a real filesystem, the data would be on disk and you'd read it in chunks instead of
 // slurping it all into memory at once.
 type Node struct {
-	inode    uint64
-	mode     os.FileMode
-	uid      uint32
-	gid      uint32
-	ctime    time.Time
-	atime    time.Time
-	mtime    time.Time
-	data     []byte
+	inode uint64
+	// mode     os.FileMode
+	// uid      uint32
+	// gid      uint32
+	// ctime    time.Time
+	// atime    time.Time
+	// mtime    time.Time
+	// data     []byte
 	parent   *Node // backpointer to the parent directory (nil for root)
 	children map[string]*Node
 	isDead   bool // indicates whether this node has been deleted
@@ -64,69 +64,94 @@ type DirEntry struct {
 	Type  os.FileMode
 }
 
-func NewFS() *FS {
-	fs := FS{root: nil, counter: atomic.Uint64{}, mu: sync.RWMutex{}}
+func NewFS(backend storage.Backend) (*FS, error) {
+	fs := FS{mu: sync.RWMutex{}, root: nil, backend: backend}
+
+	info := storage.InodeInfo{
+		Mode:  os.ModeDir | 0o755,
+		Uid:   uint32(os.Getuid()),
+		Gid:   uint32(os.Getgid()),
+		Ctime: time.Now(),
+		Atime: time.Now(),
+		Mtime: time.Now(),
+	}
+
+	inode, err := fs.backend.AllocInode(info, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	root := &Node{
-		inode:    fs.counter.Add(1),  // assign a unique inode number
-		mode:     os.ModeDir | 0o555, // dr-xr-xr-x
-		uid:      uint32(os.Getuid()),
-		gid:      uint32(os.Getgid()),
-		ctime:    time.Now(),
-		atime:    time.Now(),
-		mtime:    time.Now(),
+		inode:    inode,
 		children: make(map[string]*Node),
 	}
 
 	fs.root = root
-	return &fs
+	return &fs, nil
 }
 
-// Returns the root directory of the filesystem.
+// Root returns the root node of the filesystem.
 func (fs *FS) Root() *Node { return fs.root }
 
-// Returns the attributes of a node.
-func (fs *FS) Attrs(node *Node) Attrs {
+// Attrs returns the metadata of node.
+func (fs *FS) Attrs(node *Node) (Attrs, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	size := uint64(4096) // default size for POSIX directory
-	if !node.mode.IsDir() {
-		size = uint64(len(node.data))
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return Attrs{}, err
 	}
 
-	blocks := uint64(8) // default blocks for POSIX directory
-	if !node.mode.IsDir() {
-		blocks = uint64((len(node.data) + 511) / 512)
+	size := uint64(4096) // default size for POSIX directory
+	blocks := uint64(8)  // default blocks for POSIX directory
+
+	if isDir, _ := fs.IsDir(node); !isDir {
+		size = info.Size
+	}
+
+	if isDir, _ := fs.IsDir(node); !isDir {
+		blocks = uint64((info.Size + 511) / 512)
 	}
 
 	nlink := uint32(1)
-	if node.mode.IsDir() {
-		nlink = 2 + uint32(len(node.children))
+	if isDir, _ := fs.IsDir(node); isDir {
+		nlink = 2
+		for _, child := range node.children {
+			if isDir, _ := fs.IsDir(child); isDir {
+				nlink += 1
+			}
+		}
 	}
 
 	return Attrs{
 		Inode:  node.inode,
-		Mode:   node.mode,
+		Mode:   info.Mode,
 		Size:   size,
 		Blocks: blocks,
-		Uid:    node.uid,
-		Gid:    node.gid,
-		Ctime:  node.ctime,
-		Mtime:  node.mtime,
-		Atime:  node.atime,
+		Uid:    info.Uid,
+		Gid:    info.Gid,
+		Ctime:  info.Ctime,
+		Mtime:  info.Mtime,
+		Atime:  info.Atime,
 		Nlink:  nlink,
-	}
+	}, nil
 }
 
-// Lookup resolves ONE path component within a given directory.
-// This is the "walk the directory table" step of path resolution.
-// Returns the child node if found, or an error if not found or if the node is not a directory.
+// Lookup resolves one path component within node.
+//
+// Errors:
+//   - ErrNotDir   — node is not a directory
+//   - ErrNotFound — name does not exist in node
 func (fs *FS) Lookup(node *Node, name string) (*Node, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	if node.mode&os.ModeType != os.ModeDir {
+	isDir, err := fs.IsDir(node)
+	if err != nil {
+		return nil, err
+	}
+	if !isDir {
 		return nil, ErrNotDir
 	}
 
@@ -137,72 +162,101 @@ func (fs *FS) Lookup(node *Node, name string) (*Node, error) {
 	return child, nil
 }
 
-// Lists the contents of a node.
-// This is used by the kernel to implement `ls` and similar commands.
-// In a real filesystem, this would read the directory entries from disk instead of iterating over an in-memory map.
-// Returns an error if the node is not a directory.
+// ReadDir returns all directory entries within node.
+//
+// Errors:
+//   - ErrNotDir — node is not a directory
 func (fs *FS) ReadDir(node *Node) ([]DirEntry, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	if node.mode&os.ModeType != os.ModeDir {
+	isDir, err := fs.IsDir(node)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isDir {
 		return nil, ErrNotDir
 	}
 
 	entries := make([]DirEntry, 0, len(node.children))
 	for name, child := range node.children {
+		info, err := fs.backend.Stat(child.inode)
+		if err != nil {
+			return nil, err
+		}
 		entry := DirEntry{
 			Name:  name,
 			Inode: child.inode,
-			Type:  child.mode & os.ModeType,
+			Type:  info.Mode & os.ModeType,
 		}
 		entries = append(entries, entry)
 	}
 	return entries, nil
 }
 
-// Reads the contents of a file.
-// In a real filesystem, this would read the data from disk instead of returning an in-memory byte slice.
-// Returns an error if the node is a file.
+// ReadFile returns the full contents of node.
+//
+// Errors:
+//   - ErrNotFile — node is a directory, not a regular file
 func (fs *FS) ReadFile(node *Node) ([]byte, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	if node.mode&os.ModeType == os.ModeDir {
+	isFile, err := fs.IsFile(node)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isFile {
 		return nil, ErrNotFile
 	}
 
-	result := make([]byte, len(node.data))
-	copy(result, node.data)
-	return result, nil
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return nil, err
+	}
+
+	size := info.Size
+	data := make([]byte, size)
+	_, err = fs.backend.ReadAt(node.inode, 0, data)
+	if err != nil {
+		return []byte{}, err
+	}
+	return data, nil
 }
 
-// Reads a portion of a file starting at the given offset.
-// This is used by the kernel to implement partial reads (e.g. when using `head` or `tail`).
-// Returns the number of bytes read and an error if the node is not a file.
-func (fs *FS) ReadFileAt(node *Node, offset int64, size int64, dst []byte) (int, error) {
+// ReadFileAt reads into dst from node starting at off.
+//
+// Errors:
+//   - ErrNotFile — node is a directory, not a regular file
+func (fs *FS) ReadFileAt(node *Node, off uint64, dst []byte) (uint64, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	if node.mode&os.ModeType == os.ModeDir {
+	isFile, err := fs.IsFile(node)
+	if err != nil {
+		return 0, err
+	}
+
+	if !isFile {
 		return 0, ErrNotFile
 	}
 
-	if offset >= int64(len(node.data)) {
-		return 0, nil // EOF
+	n, err := fs.backend.ReadAt(node.inode, off, dst)
+	if err != nil {
+		return 0, err
 	}
 
-	if offset+size > int64(len(node.data)) {
-		size = int64(len(node.data)) - offset
-	}
-
-	n := copy(dst, node.data[offset:offset+size])
 	return n, nil
 }
 
-// CreateFile creates a new file with the given name and mode in the specified directory.
-// Returns an error if the node is not a directory or if a file or directory with the same
-// name already exists, or if the mode is not a regular file.
+// CreateFile creates a regular file named name inside node with the given mode.
+//
+// Errors:
+//   - ErrInvalidOp — node is dead, or mode has a type bit set (not a regular file)
+//   - ErrNotDir    — node is not a directory
+//   - ErrExists    — name already exists in node
 func (fs *FS) CreateFile(node *Node, name string, mode os.FileMode) (*Node, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -211,7 +265,12 @@ func (fs *FS) CreateFile(node *Node, name string, mode os.FileMode) (*Node, erro
 		return nil, ErrInvalidOp
 	}
 
-	if node.mode&os.ModeType != os.ModeDir {
+	isDir, err := fs.IsDir(node)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isDir {
 		return nil, ErrNotDir
 	}
 
@@ -223,21 +282,47 @@ func (fs *FS) CreateFile(node *Node, name string, mode os.FileMode) (*Node, erro
 		return nil, ErrInvalidOp
 	}
 
+	info := storage.InodeInfo{
+		Mode:  mode,
+		Uid:   uint32(os.Getuid()),
+		Gid:   uint32(os.Getgid()),
+		Ctime: time.Now(),
+		Atime: time.Now(),
+		Mtime: time.Now(),
+	}
+
+	inode, err := fs.backend.AllocInode(info, nil)
+	if err != nil {
+		return nil, err
+	}
+
 	newFile := &Node{
-		inode:    fs.counter.Add(1),
-		mode:     mode,
-		uid:      uint32(os.Getuid()),
-		gid:      uint32(os.Getgid()),
-		ctime:    time.Now(),
-		mtime:    time.Now(),
+		inode:    inode,
 		parent:   node,
 		children: nil,
 	}
 
 	node.children[name] = newFile
+
+	// update parent ctime/mtime
+	info, err = fs.backend.Stat(node.inode)
+	if err != nil {
+		return nil, err
+	}
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return nil, err
+	}
+
 	return newFile, nil
 }
 
+// CreateDir creates a directory named name inside node with the given mode.
+//
+// Errors:
+//   - ErrInvalidOp — node is dead, or mode type is not ModeDir
+//   - ErrNotDir    — node is not a directory
+//   - ErrExists    — name already exists in node
 func (fs *FS) CreateDir(node *Node, name string, mode os.FileMode) (*Node, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -246,7 +331,12 @@ func (fs *FS) CreateDir(node *Node, name string, mode os.FileMode) (*Node, error
 		return nil, ErrInvalidOp
 	}
 
-	if node.mode&os.ModeType != os.ModeDir {
+	isDir, err := fs.IsDir(node)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isDir {
 		return nil, ErrNotDir
 	}
 
@@ -258,24 +348,47 @@ func (fs *FS) CreateDir(node *Node, name string, mode os.FileMode) (*Node, error
 		return nil, ErrInvalidOp
 	}
 
+	info := storage.InodeInfo{
+		Mode:  mode,
+		Uid:   uint32(os.Getuid()),
+		Gid:   uint32(os.Getgid()),
+		Ctime: time.Now(),
+		Atime: time.Now(),
+		Mtime: time.Now(),
+	}
+
+	inode, err := fs.backend.AllocInode(info, nil)
+	if err != nil {
+		return nil, err
+	}
+
 	newDir := &Node{
-		inode:    fs.counter.Add(1),
-		mode:     mode,
-		uid:      uint32(os.Getuid()),
-		gid:      uint32(os.Getgid()),
-		ctime:    time.Now(),
-		mtime:    time.Now(),
+		inode:    inode,
 		parent:   node,
 		children: make(map[string]*Node),
 	}
 
 	node.children[name] = newDir
+
+	// update parent ctime/mtime
+	info, err = fs.backend.Stat(node.inode)
+	if err != nil {
+		return nil, err
+	}
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return nil, err
+	}
+
 	return newDir, nil
 }
 
-// MkDir creates a new directory with the given name and mode in the specified directory.
-// Returns an error if the parent is not a directory or if a file or directory with the same
-// name already exists, or if the mode is not a directory.
+// MkDir creates a directory named name inside node with the given mode.
+//
+// Errors:
+//   - ErrInvalidOp — node is dead, or mode type is not ModeDir
+//   - ErrNotDir    — node is not a directory
+//   - ErrExists    — name already exists in node
 func (fs *FS) MkDir(node *Node, name string, mode os.FileMode) (*Node, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -284,7 +397,12 @@ func (fs *FS) MkDir(node *Node, name string, mode os.FileMode) (*Node, error) {
 		return nil, ErrInvalidOp
 	}
 
-	if node.mode&os.ModeType != os.ModeDir {
+	isDir, err := fs.IsDir(node)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isDir {
 		return nil, ErrNotDir
 	}
 
@@ -296,158 +414,258 @@ func (fs *FS) MkDir(node *Node, name string, mode os.FileMode) (*Node, error) {
 		return nil, ErrInvalidOp
 	}
 
+	info := storage.InodeInfo{
+		Mode:  mode,
+		Uid:   uint32(os.Getuid()),
+		Gid:   uint32(os.Getgid()),
+		Ctime: time.Now(),
+		Atime: time.Now(),
+		Mtime: time.Now(),
+	}
+
+	inode, err := fs.backend.AllocInode(info, nil)
+	if err != nil {
+		return nil, err
+	}
+
 	newDir := &Node{
-		inode:    fs.counter.Add(1),
-		mode:     mode,
-		uid:      uint32(os.Getuid()),
-		gid:      uint32(os.Getgid()),
-		ctime:    time.Now(),
-		mtime:    time.Now(),
+		inode:    inode,
 		parent:   node,
 		children: make(map[string]*Node),
 	}
 
 	node.children[name] = newDir
+
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return nil, err
+	}
+
 	return newDir, nil
 }
 
-// WriteFile overwrites the entire contents of a file with the given data.
-// Returns an error if the node is not a file.
+// WriteFile overwrites the entire contents of node with data.
+//
+// Errors:
+//   - ErrNotFile — node is a directory, not a regular file
 func (fs *FS) WriteFile(node *Node, data []byte) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if node.mode&os.ModeType == os.ModeDir {
+	isFile, err := fs.IsFile(node)
+	if err != nil {
+		return err
+	}
+
+	if !isFile {
 		return ErrNotFile
 	}
 
-	node.data = make([]byte, len(data))
-	copy(node.data, data)
+	n, err := fs.backend.WriteAt(node.inode, 0, data)
+	if err != nil {
+		return err
+	}
 
-	node.mtime = time.Now()
-	node.ctime = time.Now()
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
+	}
+
+	err = fs.backend.SetSize(node.inode, n)
+	if err != nil {
+		return err
+	}
+
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
-// WriteFileAt writes data to a file starting at the given offset.
-// If the offset is beyond the current end of the file, the file is extended with zero bytes as needed.
-// Returns an error if the node is not a file.
-func (fs *FS) WriteFileAt(node *Node, offset int64, data []byte) (int, error) {
+// WriteFileAt writes data into node starting at off.
+// Writing past the end of the file zero-extends it.
+//
+// Errors:
+//   - ErrNotFile — node is a directory, not a regular file
+func (fs *FS) WriteFileAt(node *Node, off uint64, data []byte) (int, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if node.mode&os.ModeType == os.ModeDir {
+	isFile, err := fs.IsFile(node)
+	if err != nil {
+		return 0, err
+	}
+
+	if !isFile {
 		return 0, ErrNotFile
 	}
 
-	newOffset := offset + int64(len(data))
-
-	if newOffset > int64(len(node.data)) {
-		newData := make([]byte, newOffset)
-		copy(newData, node.data)
-		node.data = newData
+	_, err = fs.backend.WriteAt(node.inode, off, data)
+	if err != nil {
+		return 0, err
 	}
 
-	copy(node.data[offset:], data)
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return 0, err
+	}
 
-	node.mtime = time.Now()
-	node.ctime = time.Now()
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return 0, err
+	}
+
 	return len(data), nil
 }
 
-// TruncateFile changes the size of a file.
-// If the new size is smaller than the current size, the file is truncated.
-// If the new size is larger, the file is extended with zero bytes.
-// Returns an error if the node is not a file.
+// TruncateFile sets the size of node to size bytes.
+// Shrinks the file if size < current size; zero-extends it if size > current size.
+//
+// Errors:
+//   - ErrNotFile — node is a directory, not a regular file
 func (fs *FS) TruncateFile(node *Node, size uint64) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if node.mode&os.ModeType == os.ModeDir {
+	isFile, err := fs.IsFile(node)
+	if err != nil {
+		return err
+	}
+
+	if !isFile {
 		return ErrNotFile
 	}
 
-	if size < uint64(len(node.data)) {
-		node.data = node.data[:size]
-	} else {
-		newData := make([]byte, size)
-		copy(newData, node.data)
-		node.data = newData
+	err = fs.backend.Truncate(node.inode, size)
+	if err != nil {
+		return err
 	}
 
-	node.mtime = time.Now()
-	node.ctime = time.Now()
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
+	}
+
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
-// SetMode changes the mode (permissions) of a file or directory.
+// SetMode sets the permission bits of node to mode.
+//
+// Errors:
+//   - ErrInvalidOp — mode would change the node type (e.g. file to directory)
 func (fs *FS) SetMode(node *Node, mode os.FileMode) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if mode&os.ModeType != node.mode&os.ModeType {
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
+	}
+
+	if mode&os.ModeType != info.Mode&os.ModeType {
 		return ErrInvalidOp // cannot change between file and directory
 	}
 
-	node.mode = mode
+	err = fs.backend.SetMode(node.inode, mode)
+	if err != nil {
+		return err
+	}
 
-	node.mtime = time.Now()
-	node.ctime = time.Now()
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, info.Mtime)
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
+// SetOwner sets the uid and gid of node.
 func (fs *FS) SetOwner(node *Node, uid, gid uint32) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	node.uid = uid
-	node.gid = gid
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
+	}
 
-	node.mtime = time.Now()
-	node.ctime = time.Now()
+	err = fs.backend.SetOwner(node.inode, uid, gid)
+	if err != nil {
+		return err
+	}
+
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, info.Mtime)
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
+// SetMTime sets the modification time of node.
 func (fs *FS) SetMTime(node *Node, mtime time.Time) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	node.mtime = mtime
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
+	}
+
+	err = fs.backend.SetTimes(node.inode, info.Ctime, info.Atime, mtime)
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
+// SetATime sets the access time of node.
 func (fs *FS) SetATime(node *Node, atime time.Time) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	node.atime = atime
-	return nil
-}
-
-func (fs *FS) SetSize(node *Node, size uint64) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	if size < uint64(len(node.data)) {
-		node.data = node.data[:size]
-	} else {
-		newData := make([]byte, size)
-		copy(newData, node.data)
-		node.data = newData
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
 	}
 
-	node.mtime = time.Now()
-	node.ctime = time.Now()
+	err = fs.backend.SetTimes(node.inode, info.Ctime, atime, info.Mtime)
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
-// Deletes a file with the given name from the specified node.
-// Returns an error if the name does not exist or if the node is not a directory.
+// RemoveFile removes the regular file named name from node.
+//
+// Errors:
+//   - ErrNotDir    — node is not a directory
+//   - ErrNotFound  — name does not exist in node
+//   - ErrInvalidOp — name refers to a directory, not a regular file
 func (fs *FS) RemoveFile(node *Node, name string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if node.mode&os.ModeType != os.ModeDir {
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
+	}
+
+	isDir, err := fs.IsDir(node)
+	if err != nil {
+		return err
+	}
+
+	if !isDir {
 		return ErrNotDir
 	}
 
@@ -456,22 +674,54 @@ func (fs *FS) RemoveFile(node *Node, name string) error {
 		return ErrNotFound
 	}
 
-	if file.mode&os.ModeType == os.ModeDir {
+	isFile, err := fs.IsFile(file)
+	if err != nil {
+		return err
+	}
+
+	if !isFile {
 		return ErrInvalidOp
+	}
+
+	err = fs.backend.FreeInode(file.inode)
+	if err != nil {
+		return err
 	}
 
 	delete(node.children, name) // remove the file from the directory
 	file.isDead = true          // mark the file as deleted
+
+	// update parent ctime/mtime
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
-// Deletes a directory with the given name from the specified directory.
-// Returns an error if the name does not exist, if it's not a directory, or if it's not empty.
+// RemoveDir removes the empty directory named name from node.
+//
+// Errors:
+//   - ErrNotDir    — node is not a directory
+//   - ErrNotFound  — name does not exist in node
+//   - ErrInvalidOp — name refers to a file, not a directory
+//   - ErrNotEmpty  — the directory named name is not empty
 func (fs *FS) RemoveDir(node *Node, name string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if node.mode&os.ModeType != os.ModeDir {
+	info, err := fs.backend.Stat(node.inode)
+	if err != nil {
+		return err
+	}
+
+	isDir, err := fs.IsDir(node)
+	if err != nil {
+		return err
+	}
+
+	if !isDir {
 		return ErrNotDir
 	}
 
@@ -480,7 +730,12 @@ func (fs *FS) RemoveDir(node *Node, name string) error {
 		return ErrNotFound
 	}
 
-	if dir.mode&os.ModeType != os.ModeDir {
+	isDir, err = fs.IsDir(dir)
+	if err != nil {
+		return err
+	}
+
+	if !isDir {
 		return ErrInvalidOp
 	}
 
@@ -488,20 +743,42 @@ func (fs *FS) RemoveDir(node *Node, name string) error {
 		return ErrNotEmpty
 	}
 
+	err = fs.backend.FreeInode(dir.inode)
+	if err != nil {
+		return err
+	}
+
 	delete(node.children, name) // remove the directory from the parent
 	dir.isDead = true           // mark the directory as deleted
+
+	// update parent ctime/mtime
+	err = fs.backend.SetTimes(node.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
-// Renames a file or directory from oldName in oldDir to newName in newDir.
-// Returns an error if the source does not exist, if the destination parent does not exist,
-// if the destination already exists and is a non-empty directory, or if the types of the
-// source and destination do not match (e.g. trying to rename a file to a directory).
+// Rename moves oldDir/oldName to newDir/newName.
+//
+// Errors:
+//   - ErrNotDir     — oldDir or newDir is not a directory
+//   - ErrNotFound   — either directory is dead, or oldName does not exist in oldDir
+//   - ErrInvalidVal — newDir is a descendant of oldDir (sub-tree cycle found)
+//   - ErrIsDir      — source is a file but an existing directory occupies newName
+//   - ErrNotDir     — source is a directory but an existing file occupies newName
+//   - ErrNotEmpty   — destination directory exists and is non-empty
 func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if oldDir.mode&os.ModeType != os.ModeDir {
+	isDir, err := fs.IsDir(oldDir)
+	if err != nil {
+		return err
+	}
+
+	if !isDir {
 		return ErrNotDir
 	}
 
@@ -509,7 +786,12 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 		return ErrNotFound
 	}
 
-	if newDir.mode&os.ModeType != os.ModeDir {
+	isDir, err = fs.IsDir(newDir)
+	if err != nil {
+		return err
+	}
+
+	if !isDir {
 		return ErrNotDir
 	}
 
@@ -526,15 +808,36 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 		return nil
 	}
 
+	if isDir, _ = fs.IsDir(srcNode); isDir {
+		if srcNode == newDir {
+			return ErrInvalidVal // prevent sub-tree cycles
+		}
+		isDesc, err := fs.isDescendant(newDir, srcNode)
+		if err != nil {
+			return err
+		}
+		if isDesc {
+			return ErrInvalidVal // prevent sub-tree cycles
+		}
+	}
+
 	// handle existing destination
 	if destNode, ok := newDir.children[newName]; ok {
-		if destNode.mode.IsDir() && !srcNode.mode.IsDir() {
+		destIsDir, err := fs.IsDir(destNode)
+		if err != nil {
+			return err
+		}
+		srcIsDir, err := fs.IsDir(srcNode)
+		if err != nil {
+			return err
+		}
+		if destIsDir && !srcIsDir {
 			return ErrIsDir
 		}
-		if !destNode.mode.IsDir() && srcNode.mode.IsDir() {
+		if !destIsDir && srcIsDir {
 			return ErrNotDir
 		}
-		if destNode.mode.IsDir() && len(destNode.children) > 0 {
+		if destIsDir && len(destNode.children) > 0 {
 			return ErrNotEmpty
 		}
 		destNode.isDead = true // mark displaced node as gone
@@ -544,23 +847,88 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 	delete(oldDir.children, oldName)
 	srcNode.parent = newDir
 
-	srcNode.mtime = time.Now()
-	srcNode.ctime = time.Now()
+	// update file ctime
+	info, err := fs.backend.Stat(srcNode.inode)
+	if err != nil {
+		return err
+	}
+	err = fs.backend.SetTimes(srcNode.inode, time.Now(), info.Atime, info.Mtime)
+	if err != nil {
+		return err
+	}
+
+	// update newDir ctime/mtime
+	info, err = fs.backend.Stat(newDir.inode)
+	if err != nil {
+		return err
+	}
+	err = fs.backend.SetTimes(newDir.inode, time.Now(), info.Atime, time.Now())
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
+// IsDir reports whether n is a directory.
+func (fs *FS) IsDir(n *Node) (bool, error) {
+	info, err := fs.backend.Stat(n.inode)
+	if err != nil {
+		return false, err
+	}
+	return info.Mode&os.ModeType == os.ModeDir, nil
+}
+
+// IsFile reports whether n is a regular file.
+func (fs *FS) IsFile(n *Node) (bool, error) {
+	info, err := fs.backend.Stat(n.inode)
+	if err != nil {
+		return false, err
+	}
+	return info.Mode&os.ModeType != os.ModeDir, nil
+}
+
+// IsDead reports whether n has been deleted.
+func (n *Node) IsDead() bool {
+	return n.isDead
+}
+
+// INode returns the inode number of n.
 func (n *Node) INode() uint64 {
 	return n.inode
 }
 
-func (n *Node) IsDir() bool {
-	return n.mode&os.ModeType == os.ModeDir
+// Parent returns the parent directory of n, or nil for the root node.
+func (n *Node) Parent() *Node {
+	return n.parent
 }
 
-func (n *Node) IsFile() bool {
-	return n.mode&os.ModeType != os.ModeDir
-}
+// isDescendant reports whether n is a descendant of m.
+//
+// Errors:
+//   - ErrNotDir — m is not a directory
+func (fs *FS) isDescendant(n *Node, m *Node) (bool, error) {
+	isDir, err := fs.IsDir(m)
 
-func (n *Node) IsDead() bool {
-	return n.isDead
+	if err != nil {
+		return false, err
+	}
+
+	if !isDir {
+		return false, ErrNotDir
+	}
+
+	k := n
+	found := false
+	for {
+		if k.Parent() == nil || k.Parent() == fs.root {
+			break
+		}
+		if k.Parent() == m {
+			found = true
+		}
+		k = k.Parent()
+	}
+
+	return found, nil
 }

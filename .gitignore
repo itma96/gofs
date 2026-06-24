@@ -2,6 +2,7 @@
 /gofs
 /gofs-bin
 *.exe
+*.log
 
 # Go
 /vendor/

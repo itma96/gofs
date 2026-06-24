@@ -1,0 +1,69 @@
+package storage
+
+import (
+	"os"
+	"time"
+)
+
+// ---------------------------------------------------------------------------
+// This file defines the storage layer used by the filesystem core. A Backend
+// is responsible for persisting inode metadata and file contents, without
+// knowing anything about directory structure or FUSE.
+// ---------------------------------------------------------------------------
+
+// InodeInfo contains the metadata stored for an inode.
+// File contents are managed separately by the Backend's read and write methods.
+type InodeInfo struct {
+	Mode  os.FileMode
+	Uid   uint32
+	Gid   uint32
+	Ctime time.Time
+	Atime time.Time
+	Mtime time.Time
+	Size  uint64
+}
+
+// Backend defines the operations required to store inode metadata and file data.
+// Implementations may keep data in memory, write it to disk, or persist it in
+// another storage system.
+type Backend interface {
+	// AllocInode creates an inode with the supplied metadata and initial data.
+	// It returns the unique inode number assigned by the backend.
+	AllocInode(info InodeInfo, data []byte) (uint64, error)
+
+	// FreeInode removes an inode and its associated data from the backend.
+	FreeInode(ino uint64) error
+
+	// Stat returns the metadata associated with an inode.
+	Stat(ino uint64) (InodeInfo, error)
+
+	// SetMode changes an inode's file type and permission bits.
+	SetMode(ino uint64, mode os.FileMode) error
+
+	// SetOwner changes an inode's user and group ownership.
+	SetOwner(ino uint64, uid, gid uint32) error
+
+	// SetTimes changes an inode's access and modification times.
+	SetTimes(ino uint64, ctime, atime, mtime time.Time) error
+
+	// SetSize changes an inode's size
+	SetSize(ino uint64, size uint64) error
+
+	// ReadAt reads data from an inode starting at the given byte offset.
+	// It returns the number of bytes copied into dst.
+	ReadAt(ino uint64, off uint64, dst []byte) (uint64, error)
+
+	// WriteAt writes data to an inode starting at the given byte offset.
+	// It returns the number of bytes written from src.
+	WriteAt(ino uint64, off uint64, src []byte) (uint64, error)
+
+	// Truncate changes the size of an inode's data.
+	// Growing an inode fills the new region with zero bytes.
+	Truncate(ino uint64, size uint64) error
+
+	// Flush ensures that pending changes are committed to the underlying storage.
+	Flush() error
+
+	// Close releases resources held by the backend.
+	Close() error
+}
