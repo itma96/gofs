@@ -21,10 +21,19 @@ import (
 
 func newTestFS(t *testing.T) *core.FS {
 	t.Helper()
-	var backend storage.Backend = storage.NewMemBackend()
+	backend, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
 	fs, err := core.NewFS(backend)
 	if err != nil {
 		t.Fatalf("NewFS: %v", err)
+	}
+
+	err = fs.Open()
+	if err != nil {
+		t.Fatalf("Open: %v", err)
 	}
 	return fs
 }
@@ -63,9 +72,9 @@ func createFile(t *testing.T, fs *core.FS, dir *core.Node, name string, mode os.
 
 func createDir(t *testing.T, fs *core.FS, dir *core.Node, name string) *core.Node {
 	t.Helper()
-	n, err := fs.MkDir(dir, name, os.ModeDir|0o755)
+	n, err := fs.CreateDir(dir, name, os.ModeDir|0o755)
 	if err != nil {
-		t.Fatalf("MkDir(%q): %v", name, err)
+		t.Fatalf("CreateDir(%q): %v", name, err)
 	}
 	return n
 }
@@ -401,22 +410,22 @@ func TestFS_MkDir(t *testing.T) {
 	fs := setup(t)
 	root := fs.Root()
 
-	node, err := fs.MkDir(root, "subdir", os.ModeDir|0o755)
+	node, err := fs.CreateDir(root, "subdir", os.ModeDir|0o755)
 	if err != nil {
-		t.Fatalf("MkDir: %v", err)
+		t.Fatalf("CreateDir: %v", err)
 	}
 
 	attrs := mustAttrs(t, fs, node)
 	if !attrs.Mode.IsDir() {
-		t.Errorf("MkDir: got mode %v, want directory", attrs.Mode)
+		t.Errorf("CreateDir: got mode %v, want directory", attrs.Mode)
 	}
 
 	found, err := fs.Lookup(root, "subdir")
 	if err != nil {
-		t.Fatalf("Lookup after MkDir: %v", err)
+		t.Fatalf("Lookup after CreateDir: %v", err)
 	}
 	if found != node {
-		t.Error("Lookup returned different pointer than MkDir")
+		t.Error("Lookup returned different pointer than CreateDir")
 	}
 }
 
@@ -425,9 +434,9 @@ func TestFS_MkDir_Exists(t *testing.T) {
 	root := fs.Root()
 	createDir(t, fs, root, "dup")
 
-	_, err := fs.MkDir(root, "dup", os.ModeDir|0o755)
+	_, err := fs.CreateDir(root, "dup", os.ModeDir|0o755)
 	if !errors.Is(err, core.ErrExists) {
-		t.Errorf("MkDir duplicate: got %v, want ErrExists", err)
+		t.Errorf("CreateDir duplicate: got %v, want ErrExists", err)
 	}
 }
 
@@ -435,9 +444,9 @@ func TestFS_MkDir_NotDir(t *testing.T) {
 	fs := setup(t)
 	fileNode, _ := fs.Lookup(fs.Root(), "hello")
 
-	_, err := fs.MkDir(fileNode, "child", os.ModeDir|0o755)
+	_, err := fs.CreateDir(fileNode, "child", os.ModeDir|0o755)
 	if !errors.Is(err, core.ErrNotDir) {
-		t.Errorf("MkDir in file: got %v, want ErrNotDir", err)
+		t.Errorf("CreateDir in file: got %v, want ErrNotDir", err)
 	}
 }
 

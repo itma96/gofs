@@ -35,6 +35,6 @@ check: fmt vet race
 verify: build
 	bash scripts/verify.sh
 
-## clean  — remove the built binary
+## clean  — remove the built binary and test cache
 clean:
-	rm -f $(BIN)
+	rm -f $(BIN); go clean -testcache

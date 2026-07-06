@@ -104,9 +104,10 @@ internal/storage
                                    │ uses
                                    ▼
                             BlockDevice (interface)
-                              ╱            ╲
-                  MemoryBlockDevice     FileBlockDevice
-                   ([]byte, in-proc)    (*os.File: img / loop / tmpfs / partition)
+                                   │ 
+                                   ▼ 
+                            BlockDeviceImpl
+                    (*os.File: img / loop / tmpfs / memfd)
 ```
 
 Two interfaces = two layers of variation:
@@ -133,7 +134,7 @@ snapshot view.)
 - **Mountpoint** (`/tmp/gofs`) is a **view** — a directory the kernel hijacks to
   route FUSE requests to our process. Nothing is stored there; it's empty when
   unmounted.
-- **Backing store** (`gofs.img` or `/dev/loop0`) is where bytes actually live — a
+- **Backing store** (`gofs.img`, `/dev/loop0` or in-memory file) is where bytes actually live — a
   regular file or block device we treat as a raw array of blocks via `pread`/`pwrite`.
   Only this survives an unmount. Set via a `--backing <path>` flag, separate from the
   mountpoint.
@@ -153,10 +154,10 @@ costs **zero code**, just a different `--backing` target:
 - ⚠️ Pointing `--backing` at a real device silently overwrites whatever is there.
   Until battle-tested, only use a loop device / scratch volume / `gofs.img`.
 
-`MemoryBlockDevice` is conceptually an **in-process RAM disk** (like the kernel
-`brd` driver) — same idea, exposed at our Go interface boundary instead of `/dev`.
-A kernel RAM disk (`/dev/ram0`, or a file on tmpfs/`/dev/shm`) is reached via
-`FileBlockDevice`, not `MemoryBlockDevice` — it's just another path you open.
+`BlockDeviceImpl` can represent an in-memory-backed device via RAM-backed fd
+(`memfd_create`) or path-backed device modes (file/loop/disk). A kernel RAM disk
+(`'/dev/ram0'`, or a file on tmpfs/`/dev/shm`) is still accessed through the same
+unified `BlockDeviceImpl` abstraction.
 
 ---
 
@@ -194,7 +195,7 @@ Initially we planned `core.Node` to cache metadata and sync it down via a metada
 only `Meta` DTO (`GetMeta`/`SetMeta`). We rejected it because:
 - `size` already lives in storage; **times change on the same write op as size**,
   so splitting them across the boundary was an inconsistency. One owner fixes it.
-- storage keeps the (tiny: 8192 × 128 B = 1 MB) inode table **resident in memory**
+- storage keeps the (still small: 32768 × 128 B = 4 MB) inode table **resident in memory**
   anyway, so caching metadata again in `core.Node` is a redundant second copy —
   the exact "two homes → drift" hazard we've avoided everywhere (cf. derived size).
 - The kernel caches metadata in the VFS inode because its on-disk inode isn't fully
@@ -219,18 +220,18 @@ that into block allocation + cache writes internally. Illustrative shape:
 ```go
 type Backend interface {
     // content
-    ReadAt(ino uint64, off int64, dst []byte) (int, error)
-    WriteAt(ino uint64, off int64, src []byte) (int, error)  // bumps mtime/ctime
-    Truncate(ino uint64, size uint64) error                  // bumps mtime/ctime
+  ReadAt(ino uint64, off uint64, dst []byte) (uint64, error)
+  WriteAt(ino uint64, off uint64, src []byte) (uint64, error) // non-shrinking; grows as needed
+  Truncate(ino uint64, size uint64) error                     // grows/shrinks inode size
 
     // metadata: read-through + explicit setters (NO cached Meta DTO)
     Stat(ino uint64) (InodeInfo, error)                      // mode/uid/gid/times/size
     SetMode(ino uint64, mode os.FileMode) error
     SetOwner(ino uint64, uid, gid uint32) error
-    SetTimes(ino uint64, atime, mtime time.Time) error
+    SetTimes(ino uint64, ctime, atime, mtime time.Time) error
 
     // lifecycle
-    AllocInode() (uint64, error)
+    AllocInode(info InodeInfo, data []byte) (uint64, error)
     FreeInode(ino uint64) error
 
     Flush() error
@@ -252,26 +253,28 @@ format, allocator, inode table, cache) is written **once** against this.
 
 ```go
 type BlockDevice interface {
-    ReadBlock(n uint32, buf []byte) error
-    WriteBlock(n uint32, buf []byte) error
+  Type() BlockDeviceType
+  BlockSize() uint64
     NumBlocks() uint64
+  ReadBlock(n uint64, buf []byte) error
+  ReadBlockAt(n uint64, off uint64, dst []byte) error
+  ReadBlocks(n uint64, count uint64, dst []byte) error
+  WriteBlock(n uint64, buf []byte) error
+  WriteBlockAt(n uint64, off uint64, src []byte) error
+  WriteBlocks(n uint64, count uint64, src []byte) error
     Sync() error
     Close() error
 }
 ```
 
-Implementations (unexported structs; exported `New…` constructors returning the
-interface so callers only ever hold `BlockDevice`):
-- **`MemoryBlockDevice`** — backed by a single `[]byte`; copy-in/copy-out so callers
-  can't alias the backing array. In-process RAM disk; permanent test device.
-- **`FileBlockDevice`** — backed by `*os.File`; `ReadAt`/`WriteAt` at `n*blockSize`;
-  `NumBlocks` via `Seek(0, io.SeekEnd)` (works for both regular files and block
-  devices). Covers regular file, loop device, tmpfs file, `/dev/ram0`, partition.
+Implementation:
+- **`BlockDeviceImpl`** — unified implementation backed by `*os.File`, with constructor
+  modes for file, loop, disk, and RAM-backed (`memfd_create`) devices. `ReadAt`/
+  `WriteAt` are issued at `n*blockSize`; `NumBlocks` is configured per constructor
+  mode and reflects the effective device capacity.
 
-> Naming: chose `MemoryBlockDevice` / `FileBlockDevice` (suffix mirrors the
-> interface). Rejected `LoopbackBlockDevice` — "loopback" is set up externally by
-> `losetup` and is usually not even in play (opening `gofs.img` directly involves no
-> loopback); `File` honestly covers every target.
+> Naming/update: device variants are now constructor modes on one concrete type
+> (`BlockDeviceImpl`) instead of separate concrete device structs.
 
 ### 5.4 On-disk layout
 
@@ -289,9 +292,9 @@ Conventions:
  block #
 ┌────────────┬──────────────────────────────────────────────────────────┐
 │ 0          │ Superblock                                                 │
-│ 1          │ Inode bitmap   (1 block ⇒ up to 32768 inodes)              │
-│ 2 … 2+B-1  │ Block bitmap   (B = ceil(totalBlocks / 8 / 4096) blocks)   │
-│ next 256   │ Inode table    (8192 inodes ÷ 32 per block)                │
+│ 1 … B      │ Block bitmap   (B = ceil(totalBlocks / 8 / 4096) blocks)   │
+│ next I     │ Inode bitmap   (I = ceil(inodeCount / 8 / 4096) blocks)    │
+│ next 1024  │ Inode table    (32768 inodes ÷ 32 per block)               │
 │ rest       │ Data blocks    (allocated on demand)                       │
 └────────────┴──────────────────────────────────────────────────────────┘
 ```
@@ -300,9 +303,10 @@ Region boundaries are computed at format from `totalBlocks` and stored in the
 superblock — code never hardcodes offsets, it reads them from block 0.
 
 Worked sizes:
-- **64 MB device** → 16,384 blocks → bitmap = 1 block → data starts ~block 259.
+- **64 MB device** → 16,384 blocks → block bitmap = 1 block, inode bitmap = 1
+  block, inode table = 1024 blocks → data starts at block 1027.
   (Use a 64 MB device — or even a plain 64 MB file — for fast tests.)
-- **60 GB device** → ~15.7 M blocks → bitmap = 480 blocks.
+- **60 GB device** → ~15.7 M blocks → block bitmap = 480 blocks.
 
 **Superblock (block 0):**
 ```
@@ -310,11 +314,11 @@ magic        uint32   // 0x676F6673 ("gofs")
 version      uint32   // format version, from day one
 blockSize    uint32   // 4096
 totalBlocks  uint64
-inodeCount   uint32   // e.g. 8192 (fixed for now; can scale later)
+inodeCount   uint32   // 32768 (fixed for now; can scale later)
 freeBlocks   uint64
 freeInodes   uint32
-inodeBitmapStart uint32
 blockBitmapStart uint32
+inodeBitmapStart uint32
 inodeTableStart  uint32
 dataStart        uint32
 rootInode    uint64   // 1
@@ -378,8 +382,8 @@ So for M2 we **do not solve fragmentation** — just allocate from wherever's fr
   data region (slow and pointless). Safe because the **bitmap is the source of truth**
   for validity and `alloc` zero-fills on use.
 - Steps: determine device size (`Seek` to end) → compute geometry → write superblock →
-  write inode bitmap (mark inode 0 + root used) → write block bitmap (mark all metadata
-  blocks `0…dataStart-1` used) → write root inode (empty dir: `ModeDir|0755`, size 0,
+  write block bitmap (mark all metadata blocks `0…dataStart-1` used) → write inode
+  bitmap (mark inode 0 + root used) → write root inode (empty dir: `ModeDir|0755`, size 0,
   no blocks, nlink 2) → `Sync`.
 - **Mount vs format decision** via the superblock **magic number**: normal run reads
   block 0, magic present → load; absent → fail loudly ("not formatted; run --format").
@@ -389,19 +393,21 @@ So for M2 we **do not solve fragmentation** — just allocate from wherever's fr
 ### 5.8 Directory persistence — "directories are files"
 
 Everything above persists inode content + metadata, but the **tree** (names → inodes,
-parent/child) currently lives only in `core.Node.children` (RAM). For remount to show
-the tree, directories are persisted as **files whose content is a list of
-`{inode, name}` entries**, written through the same `WriteAt` path.
+parent/child) must also survive restart. In current code, directories are persisted as
+**files whose content is fixed-size dirents**, written through the same `WriteAt` path.
 
 - **Runtime:** `core.Node.children` (the map) stays the live, fast tree.
-- **On disk:** a directory's data blocks hold its serialized dirents.
+- **On disk:** a directory's data blocks hold serialized fixed-size dirents.
 - **Mutations** (create/remove/rename) update the map **and** the directory's on-disk
   content via the backend.
-- **Mount:** read the root inode's dirents, build `children`, recurse down.
+- **Mount (`OpenFS`):** read root dirents, rebuild `children`, recurse down with
+  a visited-inode guard.
 
-> The on-disk **dirent format** (e.g. `{inode uint64, nameLen uint16, name [...]}`
-> records packed into the dir's blocks) is a focused sub-design to nail before
-> Phase 6. Slots between Phase 4 and Phase 6.
+Current dirent format:
+- `DirEntrySize = 256` bytes.
+- `name[248]` zero-padded bytes + `inode uint64`.
+- `OpenFS` validates directory size alignment (`size % DirEntrySize == 0`) and skips
+  tombstone/empty records (`inode == 0`).
 
 ---
 
@@ -422,8 +428,8 @@ that appears against `BlockBackend` but not `MemBackend` is in the block layer.)
   existing core + adapter suite passes against `MemBackend`** — core is now
   content-free, interface proven.
 
-- **Phase 2 — `BlockDevice` + `MemoryBlockDevice`.** Define the interface; implement
-  the `[]byte` device with copy semantics. ✅ round-trip test.
+- **Phase 2 — `BlockDevice` + `BlockDeviceImpl` modes.** Define the interface; implement
+  the unified block-device type with file/loop/disk/ram constructor modes.
 
 - **Phase 3 — On-disk format.** Constants; `superblock` + `inode` structs (fixed, LE,
   128 B, padding); encode/decode via `encoding/binary`. `BlockBackend` skeleton over a
@@ -434,16 +440,16 @@ that appears against `BlockBackend` but not `MemBackend` is in the block layer.)
   allocators (bitmaps); inode-table read/write; implement all `Backend` methods on
   `BlockBackend` (direct-pointer addressing; truncate grow/shrink; reads clamp to
   size). Start **write-through or a dead-simple cache** — correctness first. ✅ storage
-  unit tests vs `MemoryBlockDevice`: offset r/w, truncate both ways, free+realloc
+  unit tests vs in-memory block-device mode: offset r/w, truncate both ways, free+realloc
   reuse, flush-then-reread.
-  - *(Sub-task: directory dirent format + create/remove/rename writing dirents.)*
+  - ✅ fixed-size directory dirents and `OpenFS` tree reconstruction are implemented.
 
 - **Phase 5 — Swap `BlockBackend` in behind `core`.** Construct `core` with
-  `BlockBackend` over `MemoryBlockDevice`; run the full core + adapter suite unchanged.
+  `BlockBackend` over in-memory block-device mode; run the full core + adapter suite unchanged.
   ✅ real FS logic exercised end-to-end in memory.
 
-- **Phase 6 — `FileBlockDevice` + real persistence + wire `main.go`.** Implement the
-  file device. `main.go`: add `--backing` + `--format`; build `FileBlockDevice`;
+- **Phase 6 — persistent block-device mode + wire `main.go`.** Implement path-backed
+  mode plumbing. `main.go`: add `--backing` + `--format`; build `BlockDeviceImpl`;
   format or mount-load; `Flush`+`Close` on unmount. ✅ **the milestone:** mount over
   `gofs.img`/`/dev/loop0`, `echo hi > foo` + `mkdir sub`, Ctrl-C, remount same backing,
   data survives.
@@ -470,13 +476,14 @@ that appears against `BlockBackend` but not `MemBackend` is in the block layer.)
   once `data` is gone); **inode allocation moved to storage**.
 - **Mountpoint = view; backing store = bytes.** Only the backing store persists.
   Loop device is our "closer to real" default; same code as a regular file.
-- **`MemoryBlockDevice` = in-process RAM disk;** a kernel RAM disk goes through
-  `FileBlockDevice` (it's just another path).
+- **`BlockDeviceImpl` covers RAM and path-backed devices;** RAM-backed mode can use
+  `memfd_create`, and kernel RAM disks/tmpfs paths are also handled via the same type.
 - **Fragmentation is a non-problem** with a block list — growth succeeds while any
   block is free; scattering costs only locality. Don't solve it in M2.
 - **Format = mkfs:** init metadata + root only, never zero the data region; magic
   number decides mount vs format.
-- **Directories are files** (dirents in data blocks) — that's how the tree persists.
+- **Directories are files** (fixed-size 256-byte dirents in data blocks) — that's how
+  the tree persists.
 - **Conventions:** 4096-byte blocks, little-endian, `0` = nil sentinel, inode 1 =
   root, whole-device bitmap, 128-byte inodes (32/block), 12 direct pointers + reserved
   indirect.

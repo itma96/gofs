@@ -14,7 +14,11 @@ import (
 )
 
 func TestMemBackend_AllocInode(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
 	info := storage.InodeInfo{
 		Mode:  0o640,
 		Uid:   10,
@@ -25,11 +29,11 @@ func TestMemBackend_AllocInode(t *testing.T) {
 		Size:  3,
 	}
 
-	first, err := mb.AllocInode(info, []byte("one"))
+	first, err := mb.AllocInode(0, info, []byte("one"))
 	if err != nil {
 		t.Fatalf("AllocInode first: %v", err)
 	}
-	second, err := mb.AllocInode(storage.InodeInfo{}, nil)
+	second, err := mb.AllocInode(0, storage.InodeInfo{}, nil)
 	if err != nil {
 		t.Fatalf("AllocInode second: %v", err)
 	}
@@ -47,16 +51,23 @@ func TestMemBackend_AllocInode(t *testing.T) {
 }
 
 func TestMemBackend_StatNotFound(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
 
-	if _, err := mb.Stat(1); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("Stat error = %v, want %v", err, storage.ErrNotFound)
+	if _, err := mb.Stat(1); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("Stat error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 }
 
 func TestMemBackend_FreeInode(t *testing.T) {
-	mb := storage.NewMemBackend()
-	ino, err := mb.AllocInode(storage.InodeInfo{}, nil)
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{}, nil)
 	if err != nil {
 		t.Fatalf("AllocInode: %v", err)
 	}
@@ -64,17 +75,21 @@ func TestMemBackend_FreeInode(t *testing.T) {
 	if err := mb.FreeInode(ino); err != nil {
 		t.Fatalf("FreeInode: %v", err)
 	}
-	if _, err := mb.Stat(ino); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("Stat after FreeInode error = %v, want %v", err, storage.ErrNotFound)
+	if _, err := mb.Stat(ino); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("Stat after FreeInode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
-	if err := mb.FreeInode(ino); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("second FreeInode error = %v, want %v", err, storage.ErrNotFound)
+	if err := mb.FreeInode(ino); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("second FreeInode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 }
 
 func TestMemBackend_SetMode(t *testing.T) {
-	mb := storage.NewMemBackend()
-	ino, err := mb.AllocInode(storage.InodeInfo{Mode: 0o600}, nil)
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o600}, nil)
 	if err != nil {
 		t.Fatalf("AllocInode: %v", err)
 	}
@@ -89,14 +104,18 @@ func TestMemBackend_SetMode(t *testing.T) {
 	if info.Mode != 0o755 {
 		t.Errorf("mode = %v, want %v", info.Mode, os.FileMode(0o755))
 	}
-	if err := mb.SetMode(ino+1, 0); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("missing inode error = %v, want %v", err, storage.ErrNotFound)
+	if err := mb.SetMode(ino+1, 0); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("missing inode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 }
 
 func TestMemBackend_SetOwner(t *testing.T) {
-	mb := storage.NewMemBackend()
-	ino, err := mb.AllocInode(storage.InodeInfo{}, nil)
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{}, nil)
 	if err != nil {
 		t.Fatalf("AllocInode: %v", err)
 	}
@@ -111,14 +130,18 @@ func TestMemBackend_SetOwner(t *testing.T) {
 	if info.Uid != 42 || info.Gid != 84 {
 		t.Errorf("owner = (%d, %d), want (42, 84)", info.Uid, info.Gid)
 	}
-	if err := mb.SetOwner(ino+1, 0, 0); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("missing inode error = %v, want %v", err, storage.ErrNotFound)
+	if err := mb.SetOwner(ino+1, 0, 0); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("missing inode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 }
 
 func TestMemBackend_SetTimes(t *testing.T) {
-	mb := storage.NewMemBackend()
-	ino, err := mb.AllocInode(storage.InodeInfo{}, nil)
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{}, nil)
 	if err != nil {
 		t.Fatalf("AllocInode: %v", err)
 	}
@@ -136,14 +159,18 @@ func TestMemBackend_SetTimes(t *testing.T) {
 	if !info.Ctime.Equal(ctime) || !info.Atime.Equal(atime) || !info.Mtime.Equal(mtime) {
 		t.Errorf("times = (%v, %v, %v), want (%v, %v, %v)", info.Ctime, info.Atime, info.Mtime, ctime, atime, mtime)
 	}
-	if err := mb.SetTimes(ino+1, ctime, atime, mtime); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("missing inode error = %v, want %v", err, storage.ErrNotFound)
+	if err := mb.SetTimes(ino+1, ctime, atime, mtime); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("missing inode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 }
 
 func TestMemBackend_ReadAt(t *testing.T) {
-	mb := storage.NewMemBackend()
-	ino, err := mb.AllocInode(storage.InodeInfo{Mode: 0o644, Size: 6}, []byte("abcdef"))
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o644, Size: 6}, []byte("abcdef"))
 	if err != nil {
 		t.Fatalf("AllocInode: %v", err)
 	}
@@ -167,18 +194,25 @@ func TestMemBackend_ReadAt(t *testing.T) {
 }
 
 func TestMemBackend_ReadAt_Error(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
 
-	if _, err := mb.ReadAt(1, 0, nil); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("missing inode error = %v, want %v", err, storage.ErrNotFound)
+	if _, err := mb.ReadAt(1, 0, nil); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("missing inode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 
 }
 
 func TestMemBackend_TruncateShrink(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
 	before := time.Now().Add(-time.Hour)
-	ino, err := mb.AllocInode(storage.InodeInfo{
+	ino, err := mb.AllocInode(0, storage.InodeInfo{
 		Mode:  0o644,
 		Size:  6,
 		Mtime: before,
@@ -211,8 +245,12 @@ func TestMemBackend_TruncateShrink(t *testing.T) {
 }
 
 func TestMemBackend_TruncateGrow(t *testing.T) {
-	mb := storage.NewMemBackend()
-	ino, err := mb.AllocInode(storage.InodeInfo{Mode: 0o644, Size: 2}, []byte("ab"))
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o644, Size: 2}, []byte("ab"))
 	if err != nil {
 		t.Fatalf("AllocInode: %v", err)
 	}
@@ -235,18 +273,25 @@ func TestMemBackend_TruncateGrow(t *testing.T) {
 }
 
 func TestMemBackend_Truncate_Error(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
 
-	if err := mb.Truncate(1, 0); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("missing inode error = %v, want %v", err, storage.ErrNotFound)
+	if err := mb.Truncate(1, 0); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("missing inode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 
 }
 
 func TestMemBackend_WriteAt(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
 	before := time.Now().Add(-time.Hour)
-	ino, err := mb.AllocInode(storage.InodeInfo{
+	ino, err := mb.AllocInode(0, storage.InodeInfo{
 		Mode:  0o644,
 		Size:  4,
 		Mtime: before,
@@ -286,16 +331,22 @@ func TestMemBackend_WriteAt(t *testing.T) {
 }
 
 func TestMemBackend_WriteAt_Error(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
 
-	if _, err := mb.WriteAt(1, 0, nil); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("missing inode error = %v, want %v", err, storage.ErrNotFound)
+	if _, err := mb.WriteAt(1, 0, nil); !errors.Is(err, storage.ErrInodeNotAllocated) {
+		t.Errorf("missing inode error = %v, want %v", err, storage.ErrInodeNotAllocated)
 	}
 
 }
 
 func TestMemBackend_FlushAndClose(t *testing.T) {
-	mb := storage.NewMemBackend()
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
 
 	if err := mb.Flush(); err != nil {
 		t.Errorf("Flush: %v", err)

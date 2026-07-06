@@ -2,6 +2,7 @@ package fuseadapter
 
 import (
 	"context"
+	"errors"
 	"gofs/internal/core"
 	"gofs/internal/storage"
 	"os"
@@ -76,8 +77,13 @@ var _ fs.HandleReadAller = FileHandle{}
 func NewAdapter(fs *core.FS) (*Adapter, error) {
 	if fs == nil {
 		var err error
-		var backend storage.Backend = storage.NewMemBackend()
+		var backend storage.Backend
+		backend, err = storage.NewMemBackend()
 		fs, err = core.NewFS(backend)
+		if err != nil {
+			return &Adapter{}, err
+		}
+		err = fs.Open()
 		if err != nil {
 			return &Adapter{}, err
 		}
@@ -161,7 +167,7 @@ func (d Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fs.Node
 // Mkdir creates a directory named req.Name inside d.
 // Implements fs.NodeMkdirer.
 func (d Dir) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node, error) {
-	newDir, err := d.fs.MkDir(d.n, req.Name, req.Mode)
+	newDir, err := d.fs.CreateDir(d.n, req.Name, req.Mode)
 	if err != nil {
 		return nil, MapErr(err)
 	}
@@ -447,23 +453,37 @@ func (fh FileHandle) ReadAll(ctx context.Context) ([]byte, error) {
 // MapErr converts an error from the core filesystem into a syscall.Errno
 // that bazil can return to the kernel.
 func MapErr(err error) error {
-	switch err {
-	case core.ErrNotFound:
+	if err == nil {
+		return nil
+	}
+
+	switch {
+	case errors.Is(err, core.ErrNotFound):
 		return syscall.ENOENT
-	case core.ErrNotEmpty:
+	case errors.Is(err, core.ErrNotEmpty):
 		return syscall.ENOTEMPTY
-	case core.ErrNotDir:
+	case errors.Is(err, core.ErrNotDir):
 		return syscall.ENOTDIR
-	case core.ErrIsDir:
+	case errors.Is(err, core.ErrIsDir):
 		return syscall.EISDIR
-	case core.ErrExists:
+	case errors.Is(err, core.ErrExists):
 		return syscall.EEXIST
-	case core.ErrNotFile:
+	case errors.Is(err, core.ErrNotFile):
 		return syscall.EISDIR
-	case core.ErrInvalidOp:
+	case errors.Is(err, core.ErrNoSpace):
+		return syscall.ENOSPC
+	case errors.Is(err, core.ErrFileTooBig):
+		return syscall.EFBIG
+	case errors.Is(err, core.ErrNotSupported):
+		return syscall.ENOSYS
+	case errors.Is(err, core.ErrInvalidOp):
 		return syscall.EPERM
-	case core.ErrInvalidVal:
+	case errors.Is(err, core.ErrInvalidVal):
 		return syscall.EINVAL
+	case errors.Is(err, core.ErrRead):
+		return syscall.EIO
+	case errors.Is(err, core.ErrWrite):
+		return syscall.EIO
 	default:
 		return syscall.EIO // generic "I/O error" for unexpected errors
 	}

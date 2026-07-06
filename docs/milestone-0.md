@@ -69,7 +69,7 @@ Two foundational ideas introduced here:
 ## 4. Low-level design (LLD)
 
 ### bazil's object-per-node model
-`bazil.org/fuse` (pure-Go, no cgo) maps kernel operations onto **Go interfaces**, one
+`bazil.org/fuse` (pure-Go) maps kernel operations onto **Go interfaces**, one
 object per node. You implement only the methods you need; any operation whose interface
 you don't implement is reported to the kernel as "not supported". Optional capabilities
 are discovered by **type assertion** (e.g. "does this node implement `NodeStringLookuper`?").
