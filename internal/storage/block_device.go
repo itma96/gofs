@@ -1,7 +1,9 @@
 package storage
 
 // ---------------------------------------------------------------------------
-// BlockDevice is an interface for a block device that provides fixed-size blocks of storage.
+// This file contains the BlockDevice interface, which represents a block device
+// that provides fixed-size blocks of storage. This interface is implemented by
+// various block device types such as file, loop, disk, and RAM.
 // ---------------------------------------------------------------------------
 
 type BlockDevice interface {

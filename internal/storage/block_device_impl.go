@@ -9,7 +9,8 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Implements the [BlockDevice] interface.
+// This file contains the BlockDeviceImpl implementation, which is a block device
+// that can be used as a storage backend. Implements the [BlockDevice] interface.
 // ---------------------------------------------------------------------------
 
 type BlockDeviceImpl struct {
@@ -27,6 +28,7 @@ func NewFileBlockDevice(filePath string, numBlocks uint64) (*BlockDeviceImpl, er
 	}
 
 	if !util.IsPowerOfTwo(numBlocks) {
+		_ = f.Close()
 		return nil, fmt.Errorf("%w: %v", ErrInvalidVal, "numBlocks must be a power of two")
 	}
 
@@ -116,9 +118,14 @@ func (blkDevice *BlockDeviceImpl) ReadBlock(index uint64, dst []byte) error {
 	}
 
 	blockOffset := int64(index * blkDevice.blockSize)
-	_, err := blkDevice.f.ReadAt(dst[:blkDevice.blockSize], blockOffset)
+	n, err := blkDevice.f.ReadAt(dst[:blkDevice.blockSize], blockOffset)
 	if err != nil && err != io.EOF {
 		return fmt.Errorf("%w: %v", ErrBlockRead, err)
+	}
+
+	// Zero-fill any short reads
+	for i := n; i < len(dst); i++ {
+		dst[i] = 0
 	}
 	return nil
 }
@@ -142,7 +149,7 @@ func (blkDevice *BlockDeviceImpl) ReadBlockAt(index uint64, offset uint64, dst [
 		return fmt.Errorf("%w: %v", ErrBlockRead, err)
 	}
 
-	copy(dst, blk[offset:])
+	copy(dst, blk)
 
 	return nil
 }
@@ -164,9 +171,14 @@ func (blkDevice *BlockDeviceImpl) ReadBlocks(index uint64, count uint64, dst []b
 	}
 
 	blockOffset := int64(index * blkDevice.blockSize)
-	_, err := blkDevice.f.ReadAt(dst[:byteCount], blockOffset)
+	n, err := blkDevice.f.ReadAt(dst[:byteCount], blockOffset)
 	if err != nil && err != io.EOF {
 		return fmt.Errorf("%w: %v", ErrBlockRead, err)
+	}
+
+	// Zero-fill any short reads
+	for i := n; i < int(byteCount); i++ {
+		dst[i] = 0
 	}
 	return nil
 }

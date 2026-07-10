@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"gofs/internal/core"
+	"gofs/internal/logging"
 	"gofs/internal/storage"
 	"os"
 	"syscall"
@@ -97,8 +98,11 @@ func (a *Adapter) Root() (fs.Node, error) { return Dir{n: a.fs.Root(), fs: a.fs}
 // Attr populates a with this directory's metadata.
 // Implements fs.Node.
 func (d Dir) Attr(ctx context.Context, a *fuse.Attr) error {
+	logging.Debug.Printf("Dir.Attr: n=%v", d.n)
+
 	attrs, err := d.fs.Attrs(d.n)
 	if err != nil {
+		logging.Error.Printf("Dir.Attr failed: %v", err)
 		return MapErr(err)
 	}
 
@@ -118,15 +122,19 @@ func (d Dir) Attr(ctx context.Context, a *fuse.Attr) error {
 // Create creates a file or directory named req.Name inside d.
 // Implements fs.NodeCreater.
 func (d Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (fs.Node, fs.Handle, error) {
+	logging.Debug.Printf("Dir.Create: n=%v, name=%s, mode=%v", d.n, req.Name, req.Mode)
+
 	if req.Mode&os.ModeDir != 0 { // it's a directory
 		newNode, err := d.fs.CreateDir(d.n, req.Name, req.Mode)
 		if err != nil {
+			logging.Error.Printf("Dir.Create failed: %v", err)
 			return nil, nil, MapErr(err)
 		}
 		return Dir{n: newNode, fs: d.fs}, DirHandle{n: newNode, fs: d.fs}, nil
 	} else { // it's a file
 		newNode, err := d.fs.CreateFile(d.n, req.Name, req.Mode)
 		if err != nil {
+			logging.Error.Printf("Dir.Create failed: %v", err)
 			return nil, nil, MapErr(err)
 		}
 		return File{n: newNode, fs: d.fs}, FileHandle{n: newNode, fs: d.fs, Flags: req.Flags}, nil
@@ -136,14 +144,17 @@ func (d Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.Cre
 // Remove deletes the file or directory named req.Name from d.
 // Implements fs.NodeRemover.
 func (d Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {
+	logging.Debug.Printf("Dir.Remove: n=%v, name=%s, dir=%v", d.n, req.Name, req.Dir)
 	if req.Dir { // it's a directory
 		err := d.fs.RemoveDir(d.n, req.Name)
 		if err != nil {
+			logging.Error.Printf("Dir.Remove failed: %v", err)
 			return MapErr(err)
 		}
 	} else {
 		err := d.fs.RemoveFile(d.n, req.Name)
 		if err != nil {
+			logging.Error.Printf("Dir.Remove failed: %v", err)
 			return MapErr(err)
 		}
 	}
@@ -153,12 +164,14 @@ func (d Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {
 // Rename moves req.OldName from d to newDir/req.NewName.
 // Implements fs.NodeRenamer.
 func (d Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fs.Node) error {
+	logging.Debug.Printf("Dir.Rename: n=%v, oldName=%s, newName=%s, newDir=%v", d.n, req.OldName, req.NewName, newDir)
 	targetDir, ok := newDir.(Dir)
 	if !ok {
 		return syscall.EIO
 	}
 	err := d.fs.Rename(d.n, req.OldName, targetDir.n, req.NewName)
 	if err != nil {
+		logging.Error.Printf("Dir.Rename failed: %v", err)
 		return MapErr(err)
 	}
 	return nil
@@ -167,8 +180,10 @@ func (d Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fs.Node
 // Mkdir creates a directory named req.Name inside d.
 // Implements fs.NodeMkdirer.
 func (d Dir) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node, error) {
+	logging.Debug.Printf("Dir.Mkdir: n=%v, name=%s, mode=%v", d.n, req.Name, req.Mode)
 	newDir, err := d.fs.CreateDir(d.n, req.Name, req.Mode)
 	if err != nil {
+		logging.Error.Printf("Dir.Mkdir failed: %v", err)
 		return nil, MapErr(err)
 	}
 	return Dir{n: newDir, fs: d.fs}, nil
@@ -183,8 +198,10 @@ func (d Dir) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenRes
 // Getattr populates resp with this directory's metadata.
 // Implements fs.NodeGetattrer.
 func (d Dir) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.GetattrResponse) error {
+	logging.Debug.Printf("Dir.Getattr: n=%v", d.n)
 	attrs, err := d.fs.Attrs(d.n)
 	if err != nil {
+		logging.Error.Printf("Dir.Getattr failed: %v", err)
 		return MapErr(err)
 	}
 
@@ -204,44 +221,52 @@ func (d Dir) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.G
 // Setattr applies the attribute changes in req to this directory.
 // Implements fs.NodeSetattrer.
 func (d Dir) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	logging.Debug.Printf("Dir.Setattr: n=%v, req=%v", d.n, req)
 	attrs, err := d.fs.Attrs(d.n)
 	if err != nil {
+		logging.Error.Printf("Dir.Setattr failed: %v", err)
 		return MapErr(err)
 	}
 
 	if req.Valid.Mode() {
 		err := d.fs.SetMode(d.n, req.Mode)
 		if err != nil {
+			logging.Error.Printf("Dir.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
 	if req.Valid.Uid() {
 		err := d.fs.SetOwner(d.n, req.Uid, attrs.Gid)
 		if err != nil {
+			logging.Error.Printf("Dir.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
 	if req.Valid.Gid() {
 		err := d.fs.SetOwner(d.n, attrs.Uid, req.Gid)
 		if err != nil {
+			logging.Error.Printf("Dir.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
 	if req.Valid.Mtime() {
 		err := d.fs.SetMTime(d.n, req.Mtime)
 		if err != nil {
+			logging.Error.Printf("Dir.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
 	if req.Valid.Atime() {
 		err := d.fs.SetATime(d.n, req.Atime)
 		if err != nil {
+			logging.Error.Printf("Dir.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
 
 	attrs, err = d.fs.Attrs(d.n) // re-read attrs after mutations
 	if err != nil {
+		logging.Error.Printf("Dir.Setattr failed: %v", err)
 		return MapErr(err)
 	}
 
@@ -260,13 +285,16 @@ func (d Dir) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.S
 // Lookup resolves one path component name within d.
 // Implements fs.NodeStringLookuper.
 func (d Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {
+	logging.Debug.Printf("Dir.Lookup: n=%v, name=%s", d.n, name)
 	found, err := d.fs.Lookup(d.n, name)
 	if err != nil {
+		logging.Error.Printf("Dir.Lookup failed: %v", err)
 		return nil, MapErr(err)
 	}
 
 	attrs, err := d.fs.Attrs(found)
 	if err != nil {
+		logging.Error.Printf("Dir.Lookup failed: %v", err)
 		return nil, MapErr(err)
 	}
 
@@ -282,8 +310,10 @@ func (d Dir) Lookup(ctx context.Context, name string) (fs.Node, error) {
 // Attr populates a with this file's metadata.
 // Implements fs.Node.
 func (f File) Attr(ctx context.Context, a *fuse.Attr) error {
+	logging.Debug.Printf("File.Attr: n=%v", f.n)
 	attrs, err := f.fs.Attrs(f.n)
 	if err != nil {
+		logging.Error.Printf("File.Attr failed: %v", err)
 		return MapErr(err)
 	}
 
@@ -303,8 +333,10 @@ func (f File) Attr(ctx context.Context, a *fuse.Attr) error {
 // Getattr populates resp with this file's metadata.
 // Implements fs.NodeGetattrer.
 func (f File) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.GetattrResponse) error {
+	logging.Debug.Printf("File.Getattr: n=%v, req=%v", f.n, req)
 	attrs, err := f.fs.Attrs(f.n)
 	if err != nil {
+		logging.Error.Printf("File.Getattr failed: %v", err)
 		return MapErr(err)
 	}
 
@@ -324,13 +356,16 @@ func (f File) Getattr(ctx context.Context, req *fuse.GetattrRequest, resp *fuse.
 // Setattr applies the attribute changes in req to this file.
 // Implements fs.NodeSetattrer.
 func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	logging.Debug.Printf("File.Setattr: n=%v, req=%v", f.n, req)
 	attrs, err := f.fs.Attrs(f.n)
 	if err != nil {
+		logging.Error.Printf("File.Setattr failed: %v", err)
 		return MapErr(err)
 	}
 	if req.Valid.Mode() {
 		err := f.fs.SetMode(f.n, req.Mode)
 		if err != nil {
+			logging.Error.Printf("File.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
@@ -338,6 +373,7 @@ func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.
 	if req.Valid.Uid() {
 		err := f.fs.SetOwner(f.n, req.Uid, attrs.Gid)
 		if err != nil {
+			logging.Error.Printf("File.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
@@ -345,6 +381,7 @@ func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.
 	if req.Valid.Gid() {
 		err := f.fs.SetOwner(f.n, attrs.Uid, req.Gid)
 		if err != nil {
+			logging.Error.Printf("File.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
@@ -352,6 +389,7 @@ func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.
 	if req.Valid.Mtime() {
 		err := f.fs.SetMTime(f.n, req.Mtime)
 		if err != nil {
+			logging.Error.Printf("File.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
@@ -359,6 +397,7 @@ func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.
 	if req.Valid.Atime() {
 		err := f.fs.SetATime(f.n, req.Atime)
 		if err != nil {
+			logging.Error.Printf("File.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
@@ -366,11 +405,13 @@ func (f File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.
 	if req.Valid.Size() {
 		err := f.fs.TruncateFile(f.n, req.Size)
 		if err != nil {
+			logging.Error.Printf("File.Setattr failed: %v", err)
 			return MapErr(err)
 		}
 	}
 	attrs, err = f.fs.Attrs(f.n) // re-read attrs after mutations
 	if err != nil {
+		logging.Error.Printf("File.Setattr failed: %v", err)
 		return MapErr(err)
 	}
 
@@ -395,9 +436,11 @@ func (f File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenRe
 // ReadDirAll returns all entries in this directory.
 // Implements fs.HandleReadDirAller.
 func (dh DirHandle) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
+	logging.Debug.Printf("Dir.ReadDirAll: n=%v", dh.n)
 	var entries []fuse.Dirent
 	contents, err := dh.fs.ReadDir(dh.n)
 	if err != nil {
+		logging.Error.Printf("Dir.ReadDirAll failed: %v", err)
 		return nil, MapErr(err)
 	}
 
@@ -421,8 +464,16 @@ func (dh DirHandle) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 // Read returns a chunk of the file's contents starting at req.Offset.
 // Implements fs.HandleReader.
 func (fh FileHandle) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse.ReadResponse) error {
+	logging.Debug.Printf("File.Read: n=%v, req=%v", fh.n, req)
+	if cap(resp.Data) < req.Size {
+		resp.Data = make([]byte, req.Size)
+	} else {
+		resp.Data = resp.Data[:req.Size]
+	}
+
 	n, err := fh.fs.ReadFileAt(fh.n, uint64(req.Offset), resp.Data)
 	if err != nil {
+		logging.Error.Printf("File.Read failed: %v", err)
 		return MapErr(err)
 	}
 	resp.Data = resp.Data[:n]
@@ -432,8 +483,10 @@ func (fh FileHandle) Read(ctx context.Context, req *fuse.ReadRequest, resp *fuse
 // Write writes req.Data into the file starting at req.Offset.
 // Implements fs.HandleWriter.
 func (fh FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
+	logging.Debug.Printf("File.Write: n=%v, req=%v", fh.n, req)
 	n, err := fh.fs.WriteFileAt(fh.n, uint64(req.Offset), req.Data)
 	if err != nil {
+		logging.Error.Printf("File.Write failed: %v", err)
 		return MapErr(err)
 	}
 	resp.Size = n
@@ -443,8 +496,10 @@ func (fh FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *fu
 // ReadAll returns the file's entire contents.
 // Implements fs.HandleReadAller.
 func (fh FileHandle) ReadAll(ctx context.Context) ([]byte, error) {
+	logging.Debug.Printf("File.ReadAll: n=%v", fh.n)
 	data, err := fh.fs.ReadFile(fh.n)
 	if err != nil {
+		logging.Error.Printf("File.ReadAll failed: %v", err)
 		return nil, MapErr(err)
 	}
 	return data, nil

@@ -4,6 +4,10 @@ import (
 	"errors"
 )
 
+// ---------------------------------------------------------------------------
+// Core errors
+// ---------------------------------------------------------------------------
+
 var (
 	ErrIsDir        = errors.New("Is a directory")
 	ErrNotDir       = errors.New("Not a directory")

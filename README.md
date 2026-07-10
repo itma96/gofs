@@ -1,8 +1,6 @@
 # gofs — learning to build a FUSE filesystem in Go
 
-A from-scratch FUSE filesystem, built as a first Go project. It starts as a
-read-only "hello world" and grows toward persistence, snapshots, auditing, and
-error correction.
+A from-scratch FUSE filesystem, built as my first Go project.
 
 Built on [`bazil.org/fuse`](https://pkg.go.dev/bazil.org/fuse) and developed inside **WSL2**
 
@@ -10,14 +8,14 @@ Built on [`bazil.org/fuse`](https://pkg.go.dev/bazil.org/fuse) and developed ins
 
 Normally a filesystem lives in the kernel. FUSE ("Filesystem in USErspace")
 lets you implement one as an ordinary program. When something runs
-`cat /mnt/gofs/hello`, the kernel turns that into requests, ships them to our
+`cat /mnt/gofs/hello`, the kernel turns that into requests, passes them to our
 process over `/dev/fuse`, we answer in Go, and the kernel relays the answers
 back. We implement *operations* (`lookup`, `getattr`, `read`, …) — never disk
 blocks. Where the bytes actually live is entirely our choice.
 
 ## Prerequisites
 
-- WSL2 with a Linux distro (this repo assumes Ubuntu).
+- WSL2 with a Linux distro.
 - `/dev/fuse` present and `fusermount` installed (Ubuntu has these by default).
 - Go toolchain in WSL. 
 

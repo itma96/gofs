@@ -3,6 +3,7 @@ package util
 import (
 	"fmt"
 	"gofs/internal/constants"
+	"math"
 	"math/bits"
 	"os"
 
@@ -36,6 +37,41 @@ func FindFirst(hay []byte, needle byte) int {
 	}
 
 	return -1
+}
+
+// Prepends zeros to a byte slice
+// Returns a new slice with n zeros prepended to the original slice.
+func PrependZeros(s []byte, n int) []byte {
+	return append(make([]byte, n), s...)
+}
+
+// Appends zeros to a byte slice
+func AppendZeros(s []byte, n int) []byte {
+	return append(s, make([]byte, n)...)
+}
+
+// Prints the binary representation of a byte slice in a human-readable format.
+func PrintBytes(data []byte) {
+	bytesPerLine := int(math.Ceil(math.Sqrt(float64(len(data)))))
+	for i := 0; i < len(data); i += bytesPerLine {
+		end := i + bytesPerLine
+		if end > len(data) {
+			end = len(data)
+		}
+		line := data[i:end]
+		fmt.Printf("%08x: ", i*8)
+		for _, b := range line {
+			for j := 7; j >= 0; j-- {
+				if (b>>uint(j))&1 == 1 {
+					fmt.Print("1 ")
+				} else {
+					fmt.Print("0 ")
+				}
+			}
+			fmt.Print(" ")
+		}
+		fmt.Println()
+	}
 }
 
 // DeviceSizeBytes returns the size of the device in bytes.

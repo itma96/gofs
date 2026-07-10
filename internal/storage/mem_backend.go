@@ -4,13 +4,14 @@ import (
 	"fmt"
 	"gofs/internal/constants"
 	"os"
+	"sync"
 	"time"
 )
 
 // ---------------------------------------------------------------------------
 // This file contains an in-memory storage backend. It keeps inode metadata and
 // file contents in a map, making it useful for development and tests where
-// persistent storage is not required.
+// persistent storage is not required. Implements the [Backend] interface.
 // ---------------------------------------------------------------------------
 
 type entry struct {
@@ -21,6 +22,7 @@ type entry struct {
 type MemBackend struct {
 	entries  map[uint64]*entry // maps inode numbers to their corresponding entries
 	inodeMap map[uint64]bool   // tracks allocated inodes
+	mu       sync.Mutex
 }
 
 var _ Backend = (*MemBackend)(nil)
@@ -30,6 +32,7 @@ func NewMemBackend() (*MemBackend, error) {
 	mb := &MemBackend{
 		entries:  make(map[uint64]*entry),
 		inodeMap: make(map[uint64]bool),
+		mu:       sync.Mutex{},
 	}
 
 	mb.inodeMap[0] = true // reserve inode 0 for the root directory
@@ -40,6 +43,7 @@ func NewMemBackend() (*MemBackend, error) {
 	return mb, nil
 }
 
+// Implements [Backend.AllocInode]
 func (mb *MemBackend) AllocInode(ino uint64, info InodeInfo, data []byte) (uint64, error) {
 	if ino != 0 && mb.inodeMap[ino] {
 		return 0, ErrInodeAlreadyAllocated
@@ -66,6 +70,7 @@ func (mb *MemBackend) AllocInode(ino uint64, info InodeInfo, data []byte) (uint6
 	return ino, nil
 }
 
+// Implements [Backend.FreeInode]
 func (mb *MemBackend) FreeInode(ino uint64) error {
 	if mb.inodeMap[ino] == false {
 		return fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -80,6 +85,7 @@ func (mb *MemBackend) FreeInode(ino uint64) error {
 	return nil
 }
 
+// Implements [Backend.Stat]
 func (mb *MemBackend) Stat(ino uint64) (InodeInfo, error) {
 	if mb.inodeMap[ino] == false {
 		return InodeInfo{}, fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -90,6 +96,7 @@ func (mb *MemBackend) Stat(ino uint64) (InodeInfo, error) {
 	return mb.entries[ino].info, nil
 }
 
+// Implements [Backend.SetMode]
 func (mb *MemBackend) SetMode(ino uint64, mode os.FileMode) error {
 	if mb.inodeMap[ino] == false {
 		return fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -102,6 +109,7 @@ func (mb *MemBackend) SetMode(ino uint64, mode os.FileMode) error {
 	return nil
 }
 
+// Implements [Backend.SetOwner]
 func (mb *MemBackend) SetOwner(ino uint64, uid, gid uint32) error {
 	if mb.inodeMap[ino] == false {
 		return fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -115,6 +123,7 @@ func (mb *MemBackend) SetOwner(ino uint64, uid, gid uint32) error {
 	return nil
 }
 
+// Implements [Backend.SetTimes]
 func (mb *MemBackend) SetTimes(ino uint64, ctime, atime, mtime time.Time) error {
 	if mb.inodeMap[ino] == false {
 		return fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -129,6 +138,7 @@ func (mb *MemBackend) SetTimes(ino uint64, ctime, atime, mtime time.Time) error 
 	return nil
 }
 
+// Implements [Backend.ReadAt]
 func (mb *MemBackend) ReadAt(ino uint64, off uint64, dst []byte) (uint64, error) {
 	if mb.inodeMap[ino] == false {
 		return 0, fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -148,11 +158,17 @@ func (mb *MemBackend) ReadAt(ino uint64, off uint64, dst []byte) (uint64, error)
 		size = uint64(len(data)) - off // truncate size to available data
 	}
 
+	// update atime
+	mb.mu.Lock()
+	mb.entries[ino].info.Atime = time.Now()
+	mb.mu.Unlock()
+
 	n := copy(dst, data[off:off+size])
 	return uint64(n), nil
 
 }
 
+// Implements [Backend.WriteAt]
 func (mb *MemBackend) WriteAt(ino uint64, off uint64, src []byte) (uint64, error) {
 	if mb.inodeMap[ino] == false {
 		return 0, fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -169,15 +185,18 @@ func (mb *MemBackend) WriteAt(ino uint64, off uint64, src []byte) (uint64, error
 		newData := make([]byte, newOffset)
 		copy(newData, data)
 		data = newData
-		mb.Truncate(ino, uint64(len(data)))
+		mb.entries[ino].info.Size = newOffset
 	}
 
 	copy(data[off:], src)
 	mb.entries[ino].data = data
+	mb.entries[ino].info.Mtime = time.Now()
+	mb.entries[ino].info.Ctime = time.Now()
 
 	return uint64(len(src)), nil
 }
 
+// Implements [Backend.Truncate]
 func (mb *MemBackend) Truncate(ino uint64, size uint64) error {
 	if mb.inodeMap[ino] == false {
 		return fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
@@ -199,14 +218,18 @@ func (mb *MemBackend) Truncate(ino uint64, size uint64) error {
 	}
 
 	mb.entries[ino].info.Size = uint64(len(entry.data))
+	entry.info.Mtime = time.Now()
+	entry.info.Ctime = time.Now()
 
 	return nil
 }
 
+// Implements [Backend.Flush]
 func (mb *MemBackend) Flush() error {
 	return nil
 }
 
+// Implements [Backend.Close]
 func (mb *MemBackend) Close() error {
 	return nil
 }

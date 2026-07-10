@@ -489,3 +489,15 @@ that appears against `BlockBackend` but not `MemBackend` is in the block layer.)
   indirect.
 - **`MemBackend` bridge** keeps the suite green through the `core` strip and lives on
   as a fault-isolation reference.
+- **`ReadAt` updates atime, so reads mutate the inode.** `core` takes only an `RLock`
+  for reads, so N readers hit the same inode concurrently — a data race on the in-memory
+  `atime` field and on the inode-record write-back (a whole-block read-modify-write, so
+  it corrupts even unrelated inodes sharing the block). Guarded by a **backend-wide
+  `sync.Mutex`** (`BlockBackend.mu`, `Lock()`+`defer Unlock()`) spanning the atime set,
+  `Encode`, and device `WriteBlockAt`. Global (not per-inode) is deliberate: the persist
+  unit is the *block* (32 inodes/block), so inode-keyed striping would still lose updates —
+  any future striping must key on **block number**, not `ino`. The locked region is large
+  today only because we write-through on every read; **once the block cache lands (Phase 7),
+  the device write becomes a "mark dirty" and the critical section shrinks to the in-memory
+  `atime` store**, with the flusher persisting under its own lock. The mutex itself stays —
+  it protects reader-vs-reader mutation of inode memory, which is independent of write-back.

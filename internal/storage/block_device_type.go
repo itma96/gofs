@@ -1,5 +1,11 @@
 package storage
 
+// ---------------------------------------------------------------------------
+// This file contains the BlockDeviceType definition, which represents the type of a block device.
+// Currently supported types are: file, loop, disk, and ram. This type is used to identify the
+// specific implementation of a block device in the [BlockDeviceImpl] struct.
+// ---------------------------------------------------------------------------
+
 type BlockDeviceType int
 
 const (

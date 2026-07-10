@@ -67,19 +67,19 @@ type Superblock struct {
 
 // Inode record — 128 encoded bytes (32 per 4 KB block).
 type Inode struct {
-	mode           uint32
-	uid            uint32
-	gid            uint32
-	_              [4]byte // explicit padding to align to 8 bytes
-	size           uint64
-	atime          int64 // unix nanos (time.Time <-> int64 via UnixNano)
-	ctime          int64
-	mtime          int64
+	mode           uint32     // file type and permissions (e.g., 0o100644 for regular file, 0o040755 for directory)
+	uid            uint32     // user ID of the owner
+	gid            uint32     // group ID of the owner
+	_              [4]byte    // explicit padding for allignment
+	size           uint64     // size of the file in bytes
+	atime          int64      // unix nanos (time.Time <-> int64 via UnixNano)
+	ctime          int64      // unix nanos (time.Time <-> int64 via UnixNano)
+	mtime          int64      // unix nanos (time.Time <-> int64 via UnixNano)
 	nlink          uint32     // for later hardlinks; computed value otherwise
 	direct         [12]uint32 // 12 direct pointers      → 48 KB inline
 	singleIndirect uint32     // block of 1024 pointers  → +4 MB
 	doubleIndirect uint32     // reserved
-	_              [20]byte
+	_              [20]byte   // explicit padding for allignment
 }
 
 // DirEntry record — 256 encoded bytes (16 per 4 KB block).
@@ -90,16 +90,19 @@ type DirEntry struct {
 
 // Layout of the filesystem on disk
 type Layout struct {
-	totalBlocks      uint64
-	inodeCount       uint32
-	superBlockStart  uint32
-	blockBitmapStart uint32
-	blockBitmapSize  uint32
-	inodeBitmapStart uint32
-	inodeBitmapSize  uint32
-	inodeTableStart  uint32
-	inodeTableSize   uint32
-	dataStart        uint32
+	totalBlocks      uint64 // total blocks in the device (including superblock, bitmaps, inode table, and data region)
+	freeBlocks       uint64 // free blocks in the data region (not including superblock, bitmaps, inode table)
+	freeInodes       uint32 // free inode records available
+	rootInode        uint64 // inode number of the root directory (always 1)
+	inodeCount       uint32 // total inode records in the inode table
+	superBlockStart  uint32 // block number of the superblock (always 0)
+	blockBitmapStart uint32 // block number of the first block of the block bitmap
+	blockBitmapSize  uint32 // size of the block bitmap in blocks
+	inodeBitmapStart uint32 // block number of the first block of the inode bitmap
+	inodeBitmapSize  uint32 // size of the inode bitmap in blocks
+	inodeTableStart  uint32 // block number of the first block of the inode table
+	inodeTableSize   uint32 // size of the inode table in blocks
+	dataStart        uint32 // block number of the first block of the data region
 }
 
 // Encodes the layout into a byte slice.
@@ -148,6 +151,8 @@ func (sb *Superblock) Decode(src []byte) error {
 	return nil
 }
 
+// Encodes the bitmap into a byte slice.
+// The slice must be at least as long as the bitmap.
 func (bmp Bitmap) Encode(dst []byte) error {
 	if len(dst) < len(bmp) {
 		return fmt.Errorf("%w: %v", ErrEncode, ErrInvalidVal)
@@ -156,6 +161,8 @@ func (bmp Bitmap) Encode(dst []byte) error {
 	return nil
 }
 
+// Decodes the bitmap from a byte slice.
+// The slice must be at least as long as the bitmap.
 func (bmp *Bitmap) Decode(src []byte) error {
 	if len(src) < len(*bmp) {
 		return fmt.Errorf("%w: %v", ErrDecode, ErrInvalidVal)
@@ -164,10 +171,13 @@ func (bmp *Bitmap) Decode(src []byte) error {
 	return nil
 }
 
+// Encodes the inode into a byte slice.
+// The slice must be at least as long as the inode record.
 func (ino *Inode) Encode(dst []byte) error {
 	if len(dst) < constants.InodeRecordSize {
 		return fmt.Errorf("%w: %v", ErrEncode, ErrInvalidVal)
 	}
+
 	le := binary.LittleEndian
 	le.PutUint32(dst[inoModeOffset:inoModeOffset+4], ino.mode)
 	le.PutUint32(dst[inoUidOffset:inoUidOffset+4], ino.uid)
@@ -185,10 +195,13 @@ func (ino *Inode) Encode(dst []byte) error {
 	return nil
 }
 
+// Decodes the inode from a byte slice.
+// The slice must be at least as long as the inode record.
 func (ino *Inode) Decode(src []byte) error {
 	if len(src) < constants.InodeRecordSize {
 		return fmt.Errorf("%w: %v", ErrDecode, ErrInvalidVal)
 	}
+
 	le := binary.LittleEndian
 	ino.mode = le.Uint32(src[inoModeOffset : inoModeOffset+4])
 	ino.uid = le.Uint32(src[inoUidOffset : inoUidOffset+4])
@@ -206,6 +219,8 @@ func (ino *Inode) Decode(src []byte) error {
 	return nil
 }
 
+// Encodes the directory entry into a byte slice.
+// The slice must be at least as long as the directory entry record.
 func (de *DirEntry) Encode(dst []byte) error {
 	if len(dst) < constants.DirEntrySize {
 		return fmt.Errorf("%w: %v", ErrEncode, ErrInvalidVal)
@@ -215,6 +230,8 @@ func (de *DirEntry) Encode(dst []byte) error {
 	return nil
 }
 
+// Decodes the directory entry from a byte slice.
+// The slice must be at least as long as the directory entry record.
 func (de *DirEntry) Decode(src []byte) error {
 	if len(src) < constants.DirEntrySize {
 		return fmt.Errorf("%w: %v", ErrDecode, ErrInvalidVal)

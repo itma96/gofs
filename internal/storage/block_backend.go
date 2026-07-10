@@ -5,11 +5,13 @@ import (
 	"gofs/internal/constants"
 	"gofs/internal/util"
 	"os"
+	"sync"
 	"time"
 )
 
 // ---------------------------------------------------------------------------
-// BlockBackend is a storage backend that uses a block device as its storage medium.
+// This file contains the BlockBackend implementation, which is a storage backend
+// that uses a block device as its storage medium. Implements the [Backend] interface.
 // ---------------------------------------------------------------------------
 
 const (
@@ -25,12 +27,15 @@ type BlockBackend struct {
 	inodeMap   Bitmap
 	blockMap   Bitmap
 	inodes     []Inode
+	mu         sync.Mutex
 }
 
 var _ Backend = (*BlockBackend)(nil)
 
 func NewBlkBackend(device BlockDevice, format bool) (*BlockBackend, error) {
 	blk := BlockBackend{}
+
+	blk.mu = sync.Mutex{}
 
 	if format {
 		totalBlocks := device.NumBlocks()
@@ -60,6 +65,8 @@ func NewBlkBackend(device BlockDevice, format bool) (*BlockBackend, error) {
 	if err != nil {
 		return nil, fmt.Errorf("[storage.BlockBackend] %w: %v", ErrOpenDevice, err)
 	}
+
+	blk.device = device
 
 	return &blk, nil
 }
@@ -120,7 +127,7 @@ func (blkBackend *BlockBackend) AllocInode(ino uint64, info InodeInfo, data []by
 				padding := make([]byte, constants.BlockSize-(end-start))
 				blockData = append(blockData, padding...)
 			}
-			// write the data to the device
+			// Write the data to the device
 			err := blkBackend.device.WriteBlock(uint64(blockIndex), blockData)
 			if err != nil {
 				return 0, fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
@@ -349,7 +356,7 @@ func (blkBackend *BlockBackend) ReadAt(ino uint64, off uint64, dst []byte) (uint
 		dst = dst[:blkBackend.inodes[ino].size-off] // truncate dst to the actual file size
 	}
 
-	// find the block number and offset within the block (handle only direct pointers for now)
+	// Find the block number and offset within the block (handle only direct pointers for now)
 	blockIndex := off / blkBackend.device.BlockSize()
 	blockOffset := off % blkBackend.device.BlockSize()
 
@@ -374,7 +381,9 @@ func (blkBackend *BlockBackend) ReadAt(ino uint64, off uint64, dst []byte) (uint
 		blockOffset = 0 // reset offset for subsequent blocks
 	}
 
-	// update inode access time
+	// Update inode access time
+	blkBackend.mu.Lock() // Not very efficient but we'll keep it simple for now. Adding a block cache layer would help with this.
+	defer blkBackend.mu.Unlock()
 	blkBackend.inodes[ino].atime = time.Now().UnixNano()
 	inoRecordBytes := make([]byte, constants.InodeRecordSize)
 	err := blkBackend.inodes[ino].Encode(inoRecordBytes)
@@ -399,23 +408,24 @@ func (blkBackend *BlockBackend) WriteAt(ino uint64, off uint64, src []byte) (uin
 	if !blkBackend.inodeMap.IsSet(ino) {
 		return 0, ErrInodeNotAllocated
 	}
+	prePendedBytes := 0
 	if off > blkBackend.inodes[ino].size {
-		return 0, fmt.Errorf(
-			"[storage.BlockBackend] %w: write offset %d beyond end of file size %d",
-			ErrInvalidVal,
-			off,
-			blkBackend.inodes[ino].size,
-		)
+		// Prepend zeros to fill the gap
+		prePendedBytes = int(off - blkBackend.inodes[ino].size)
+		src = util.PrependZeros(src, prePendedBytes)
+		off = blkBackend.inodes[ino].size
 	}
 	if off+uint64(len(src)) > uint64(len(blkBackend.inodes[ino].direct))*blkBackend.device.BlockSize() {
 		return 0, fmt.Errorf("[storage.BlockBackend] %w: %v", ErrFileSizeExceeded, "write exceeds maximum file size")
 	}
 
 	// Check if we have enough free blocks to accommodate the write
-	newBytesRequired := off + uint64(len(src)) - blkBackend.inodes[ino].size
-	newBlocksRequired := (newBytesRequired + blkBackend.device.BlockSize() - 1) / blkBackend.device.BlockSize()
-	if newBlocksRequired > blkBackend.superblock.freeBlocks {
-		return 0, fmt.Errorf("[storage.BlockBackend] %w: %v", ErrNoFreeSpaceAvailable, "not enough free blocks available")
+	if off+uint64(len(src)) > blkBackend.inodes[ino].size {
+		newBytesRequired := off + uint64(len(src)) - blkBackend.inodes[ino].size
+		newBlocksRequired := (newBytesRequired + blkBackend.device.BlockSize() - 1) / blkBackend.device.BlockSize()
+		if newBlocksRequired > blkBackend.superblock.freeBlocks {
+			return 0, fmt.Errorf("[storage.BlockBackend] %w: %v", ErrNoFreeSpaceAvailable, "not enough free blocks available")
+		}
 	}
 
 	// Find the block number and offset within the block (handle only direct pointers for now)
@@ -493,7 +503,7 @@ func (blkBackend *BlockBackend) WriteAt(ino uint64, off uint64, src []byte) (uin
 		return 0, fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
 	}
 
-	return uint64(bytesWritten), nil
+	return uint64(bytesWritten - prePendedBytes), nil
 }
 
 // Truncate implements [Backend.Truncate].
@@ -502,13 +512,15 @@ func (blkBackend *BlockBackend) Truncate(ino uint64, size uint64) error {
 		return ErrInodeNotAllocated
 	}
 
+	oldSize := blkBackend.inodes[ino].size
+
 	if size > constants.BlockSize*uint64(len(blkBackend.inodes[ino].direct)) {
 		return ErrFileSizeExceeded
 	}
 
 	// If size is greater than current size, we need to allocate new blocks
-	if size > blkBackend.inodes[ino].size {
-		blockCount := blkBackend.inodes[ino].size / constants.BlockSize
+	if size > oldSize {
+		blockCount := (oldSize + constants.BlockSize - 1) / constants.BlockSize
 		blocksNeeded := (size + constants.BlockSize - 1) / constants.BlockSize
 
 		// Check if we have enough free blocks to allocate
@@ -521,6 +533,14 @@ func (blkBackend *BlockBackend) Truncate(ino uint64, size uint64) error {
 			if blockIndex == -1 {
 				return ErrNoFreeSpaceAvailable
 			}
+
+			// Zero out the new block
+			zeroBlock := make([]byte, blkBackend.device.BlockSize())
+			err := blkBackend.device.WriteBlock(uint64(blockIndex), zeroBlock)
+			if err != nil {
+				return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
+			}
+
 			blkBackend.blockMap.Set(uint64(blockIndex))
 			blkBackend.inodes[ino].direct[i] = uint32(blockIndex)
 		}
@@ -529,16 +549,38 @@ func (blkBackend *BlockBackend) Truncate(ino uint64, size uint64) error {
 
 	} else {
 		// If size is less than current size, we need to free blocks
-		blockCount := blkBackend.inodes[ino].size / constants.BlockSize
+		blockCount := (oldSize + constants.BlockSize - 1) / constants.BlockSize
 		blocksNeeded := (size + constants.BlockSize - 1) / constants.BlockSize
 		blocksFreed := uint64(0)
 
 		for i := blocksNeeded; i < blockCount; i++ {
 			blockIndex := blkBackend.inodes[ino].direct[i]
 			if blockIndex != 0 {
+				// Zero out the block before freeing it
+				zeroBlock := make([]byte, blkBackend.device.BlockSize())
+				err := blkBackend.device.WriteBlock(uint64(blockIndex), zeroBlock)
+				if err != nil {
+					return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
+				}
+
 				blkBackend.blockMap.Clear(uint64(blockIndex))
 				blkBackend.inodes[ino].direct[i] = 0
 				blocksFreed++
+			}
+		}
+
+		// If shrinking keeps a partial last block, zero its truncated tail so
+		// future growth does not expose stale bytes.
+		if size > 0 {
+			blockOffset := size % constants.BlockSize
+			if blockOffset != 0 {
+				blockIndex := blkBackend.inodes[ino].direct[size/constants.BlockSize]
+				if blockIndex != 0 {
+					zeroedBytes := int(constants.BlockSize - blockOffset)
+					if err := blkBackend.device.WriteBlockAt(uint64(blockIndex), blockOffset, make([]byte, zeroedBytes)); err != nil {
+						return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
+					}
+				}
 			}
 		}
 
@@ -597,17 +639,6 @@ func (blkBackend *BlockBackend) Truncate(ino uint64, size uint64) error {
 // Initializes the block device with a new filesystem layout,
 // including superblock, bitmaps, and inode table.
 func (blkBackend *BlockBackend) formatDevice(device BlockDevice, layout Layout) error {
-	/*
-	    block #
-	   ┌────────────┬──────────────────────────────────────────────────────────┐
-	   │ 0          │ Superblock                                                 │
-	   │ 1 … B      │ Block bitmap   (B = ceil(totalBlocks / 8 / 4096) blocks)   │
-	   │ next I     │ Inode bitmap   (I = ceil(inodeCount / 8 / 4096) blocks)    │
-	   │ next 1024  │ Inode table    (32768 inodes ÷ 32 per block)               │
-	   │ rest       │ Data blocks                         │
-	   └────────────┴──────────────────────────────────────────────────────────┘
-	*/
-
 	// Initialize superblock, bitmaps, inode table etc
 	super := Superblock{
 		magic:            constants.BlockMagic,
@@ -633,26 +664,38 @@ func (blkBackend *BlockBackend) formatDevice(device BlockDevice, layout Layout) 
 		return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
 	}
 
-	blockMap := NewBitmap(layout.totalBlocks) // 1 bit per block
+	blockBitMap := NewBitmap(layout.totalBlocks) // 1 bit per block
 	for i := uint64(0); i < uint64(layout.dataStart); i++ {
-		blockMap.Set(i)
+		blockBitMap.Set(i)
 	}
 
-	err = device.WriteBlocks(uint64(layout.blockBitmapStart), uint64(layout.blockBitmapSize), blockMap)
+	blockBitMapBytes := make([]byte, uint64(layout.blockBitmapSize)*device.BlockSize())
+	err = blockBitMap.Encode(blockBitMapBytes)
+	if err != nil {
+		return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrEncode, err)
+	}
+
+	err = device.WriteBlocks(uint64(layout.blockBitmapStart), uint64(layout.blockBitmapSize), blockBitMapBytes)
 	if err != nil {
 		return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
 	}
 
-	inodeMap := NewBitmap(uint64(constants.InodeCount)) // 1 bit per inode
-	inodeMap.Set(0)                                     // reserve inode 0 (not used)
+	inodeBitMap := NewBitmap(uint64(constants.InodeCount)) // 1 bit per inode
+	inodeBitMap.Set(0)                                     // reserve inode 0 (not used)
 
-	err = device.WriteBlocks(uint64(layout.inodeBitmapStart), uint64(layout.inodeBitmapSize), inodeMap)
+	inodeBitMapBytes := make([]byte, uint64(layout.inodeBitmapSize)*device.BlockSize())
+	err = inodeBitMap.Encode(inodeBitMapBytes)
+	if err != nil {
+		return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrEncode, err)
+	}
+
+	err = device.WriteBlocks(uint64(layout.inodeBitmapStart), uint64(layout.inodeBitmapSize), inodeBitMapBytes)
 	if err != nil {
 		return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
 	}
 
-	inodeTable := make([]byte, uint64(layout.inodeTableSize)*device.BlockSize())
-	err = device.WriteBlocks(uint64(layout.inodeTableStart), uint64(layout.inodeTableSize), inodeTable)
+	inodeTableBytes := make([]byte, uint64(layout.inodeTableSize)*device.BlockSize())
+	err = device.WriteBlocks(uint64(layout.inodeTableStart), uint64(layout.inodeTableSize), inodeTableBytes)
 	if err != nil {
 		return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceWrite, err)
 	}
@@ -673,6 +716,14 @@ func (blkBackend *BlockBackend) openDevice(device BlockDevice) error {
 	err = super.Decode(blk)
 	if err != nil {
 		return fmt.Errorf("[storage.BlockBackend] %w: %v", ErrDeviceRead, err)
+	}
+
+	// Check magic number and version
+	if super.magic != constants.BlockMagic {
+		return fmt.Errorf("[storage.BlockBackend] %w: invalid magic number", ErrInvalidVal)
+	}
+	if super.version != constants.Version {
+		return fmt.Errorf("[storage.BlockBackend] %w: unsupported version", ErrInvalidVal)
 	}
 
 	blockBitmapSize := uint64(super.inodeBitmapStart - super.blockBitmapStart)

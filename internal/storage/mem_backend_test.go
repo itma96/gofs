@@ -1,8 +1,8 @@
 package storage_test
 
 // Run with:
-//   go test ./internal/storage/
-//   go test -v -race ./internal/sto/
+//   go test ./internal/storage/ -run TestMemBackend
+//   go test -v -race ./internal/storage/
 
 import (
 	"errors"
@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func TestMemBackend_AllocInode(t *testing.T) {
+func TestMemBackend_AllocInode_Implicit(t *testing.T) {
 	mb, err := storage.NewMemBackend()
 	if err != nil {
 		t.Fatalf("NewMemBackend: %v", err)
@@ -26,27 +26,52 @@ func TestMemBackend_AllocInode(t *testing.T) {
 		Ctime: time.Unix(100, 0),
 		Atime: time.Unix(200, 0),
 		Mtime: time.Unix(300, 0),
-		Size:  3,
+		Size:  4096,
 	}
 
-	first, err := mb.AllocInode(0, info, []byte("one"))
+	ino, err := mb.AllocInode(0, info, []byte("one"))
 	if err != nil {
 		t.Fatalf("AllocInode first: %v", err)
 	}
-	second, err := mb.AllocInode(0, storage.InodeInfo{}, nil)
-	if err != nil {
-		t.Fatalf("AllocInode second: %v", err)
-	}
-	if first == second {
-		t.Fatalf("inode numbers are equal: %d", first)
-	}
 
-	got, err := mb.Stat(first)
+	got, err := mb.Stat(ino)
 	if err != nil {
 		t.Fatalf("Stat: %v", err)
 	}
 	if !reflect.DeepEqual(got, info) {
 		t.Errorf("Stat = %+v, want %+v", got, info)
+	}
+}
+
+func TestMemBackend_AllocInode_Explicit(t *testing.T) {
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	info := storage.InodeInfo{
+		Mode:  0o640,
+		Uid:   10,
+		Gid:   20,
+		Ctime: time.Unix(100, 0),
+		Atime: time.Unix(200, 0),
+		Mtime: time.Unix(300, 0),
+		Size:  4096,
+	}
+
+	ino, err := mb.AllocInode(7, info, nil)
+	if err != nil {
+		t.Fatalf("AllocInode(7): %v", err)
+	}
+	if ino != 7 {
+		t.Errorf("explicit inode: got %d, want 7", ino)
+	}
+	if _, err := mb.Stat(7); err != nil {
+		t.Errorf("Stat(7): %v", err)
+	}
+
+	if _, err := mb.AllocInode(7, storage.InodeInfo{}, nil); !errors.Is(err, storage.ErrInodeAlreadyAllocated) {
+		t.Errorf("realloc of inode 7: got %v, want ErrInodeAlreadyAllocated", err)
 	}
 }
 
@@ -80,6 +105,30 @@ func TestMemBackend_FreeInode(t *testing.T) {
 	}
 	if err := mb.FreeInode(ino); !errors.Is(err, storage.ErrInodeNotAllocated) {
 		t.Errorf("second FreeInode error = %v, want %v", err, storage.ErrInodeNotAllocated)
+	}
+}
+
+func TestMemBackend_FreeInode_ReuseInode(t *testing.T) {
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	a, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o600}, nil)
+	if err != nil {
+		t.Fatalf("AllocInode a: %v", err)
+	}
+
+	if err := mb.FreeInode(a); err != nil {
+		t.Fatalf("FreeInode(a): %v", err)
+	}
+
+	c, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o600}, nil)
+	if err != nil {
+		t.Fatalf("AllocInode c: %v", err)
+	}
+	if c != a {
+		t.Errorf("realloc after free: got inode %d, want %d (first-fit reuse)", c, a)
 	}
 }
 
@@ -353,5 +402,106 @@ func TestMemBackend_FlushAndClose(t *testing.T) {
 	}
 	if err := mb.Close(); err != nil {
 		t.Errorf("Close: %v", err)
+	}
+}
+
+func TestMemBackend_Truncate_ToZero(t *testing.T) {
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o644, Size: 6}, []byte("abcdef"))
+	if err != nil {
+		t.Fatalf("AllocInode: %v", err)
+	}
+
+	if err := mb.Truncate(ino, 0); err != nil {
+		t.Fatalf("Truncate(0): %v", err)
+	}
+	info, err := mb.Stat(ino)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Size != 0 {
+		t.Errorf("size = %d, want 0", info.Size)
+	}
+
+	buf := make([]byte, 6)
+	n, err := mb.ReadAt(ino, 0, buf)
+	if err != nil {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("read count on empty inode = %d, want 0", n)
+	}
+
+	if _, err := mb.WriteAt(ino, 0, []byte("new")); err != nil {
+		t.Fatalf("WriteAt after truncate: %v", err)
+	}
+	n, err = mb.ReadAt(ino, 0, buf)
+	if err != nil {
+		t.Fatalf("ReadAt after rewrite: %v", err)
+	}
+	if got := string(buf[:n]); got != "new" {
+		t.Errorf("data = %q, want %q", got, "new")
+	}
+}
+
+func TestMemBackend_WriteAt_Append(t *testing.T) {
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o644, Size: 4}, []byte("abcd"))
+	if err != nil {
+		t.Fatalf("AllocInode: %v", err)
+	}
+
+	n, err := mb.WriteAt(ino, 4, []byte("ef"))
+	if err != nil {
+		t.Fatalf("WriteAt append: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("append count = %d, want 2", n)
+	}
+
+	info, err := mb.Stat(ino)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Size != 6 {
+		t.Errorf("size = %d, want 6", info.Size)
+	}
+
+	buf := make([]byte, 6)
+	n, err = mb.ReadAt(ino, 0, buf)
+	if err != nil {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if got := string(buf[:n]); got != "abcdef" {
+		t.Errorf("data = %q, want %q", got, "abcdef")
+	}
+}
+
+func TestMemBackend_ReadAt_ClampsToSize(t *testing.T) {
+	mb, err := storage.NewMemBackend()
+	if err != nil {
+		t.Fatalf("NewMemBackend: %v", err)
+	}
+
+	ino, err := mb.AllocInode(0, storage.InodeInfo{Mode: 0o644, Size: 3}, []byte("abc"))
+	if err != nil {
+		t.Fatalf("AllocInode: %v", err)
+	}
+
+	buf := make([]byte, 10)
+	n, err := mb.ReadAt(ino, 1, buf)
+	if err != nil {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if got := string(buf[:n]); got != "bc" {
+		t.Errorf("clamped read = %q, want %q", got, "bc")
 	}
 }

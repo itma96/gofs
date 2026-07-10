@@ -132,7 +132,8 @@ type Backend interface {
 	WriteAt(ino uint64, off uint64, src []byte) (uint64, error)
 
 	// Truncate changes the size of an inode's data.
-	// Growing an inode fills the new region with zero bytes.
+	// Growing an inode fills the new region with zero bytes and keeps the existing data intact.
+	// Shrinking an inode zeroes out data beyond the new size.
 	//
 	// Params:
 	//  - ino: the inode number to truncate

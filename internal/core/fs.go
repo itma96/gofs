@@ -448,18 +448,28 @@ func (fs *FS) CreateFile(node *Node, name string, mode os.FileMode) (*Node, erro
 	node.children[name] = newFile
 
 	// update parent directory entries
-	dirEntry := storage.DirEntry{}
-	copy(dirEntry.Name[:], name)
-	dirEntry.Inode = inode
-
-	dirEntryRecordBytes := make([]byte, constants.DirEntrySize)
-	err = dirEntry.Encode(dirEntryRecordBytes)
+	info, err = fs.backend.Stat(node.inode)
 	if err != nil {
 		return nil, mapErr(err)
 	}
 
-	dirEntryRecordOffset := (len(node.children) - 1) * constants.DirEntrySize
-	_, err = fs.backend.WriteAt(node.inode, uint64(dirEntryRecordOffset), dirEntryRecordBytes)
+	dirEntriesBytes := make([]byte, info.Size)
+	_, err = fs.backend.ReadAt(node.inode, 0, dirEntriesBytes)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+
+	err = fs.appendDirEntry(&dirEntriesBytes, name, inode)
+	if err != nil {
+		return nil, err
+	}
+
+	err = fs.backend.Truncate(node.inode, uint64(len(dirEntriesBytes)))
+	if err != nil {
+		return nil, mapErr(err)
+	}
+
+	_, err = fs.backend.WriteAt(node.inode, 0, dirEntriesBytes)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -543,18 +553,28 @@ func (fs *FS) CreateDir(node *Node, name string, mode os.FileMode) (*Node, error
 	node.children[name] = newDir
 
 	// update parent directory entries
-	dirEntry := storage.DirEntry{}
-	copy(dirEntry.Name[:], name)
-	dirEntry.Inode = inode
-
-	dirEntryRecordBytes := make([]byte, constants.DirEntrySize)
-	err = dirEntry.Encode(dirEntryRecordBytes)
+	info, err = fs.backend.Stat(node.inode)
 	if err != nil {
 		return nil, mapErr(err)
 	}
 
-	dirEntryRecordOffset := (len(node.children) - 1) * constants.DirEntrySize
-	_, err = fs.backend.WriteAt(node.inode, uint64(dirEntryRecordOffset), dirEntryRecordBytes)
+	dirEntriesBytes := make([]byte, info.Size)
+	_, err = fs.backend.ReadAt(node.inode, 0, dirEntriesBytes)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+
+	err = fs.appendDirEntry(&dirEntriesBytes, name, inode)
+	if err != nil {
+		return nil, err
+	}
+
+	err = fs.backend.Truncate(node.inode, uint64(len(dirEntriesBytes)))
+	if err != nil {
+		return nil, mapErr(err)
+	}
+
+	_, err = fs.backend.WriteAt(node.inode, 0, dirEntriesBytes)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -870,29 +890,21 @@ func (fs *FS) RemoveFile(node *Node, name string) error {
 	if err != nil {
 		return mapErr(err)
 	}
-	for i := 0; i < len(dirEntriesBytes); i += constants.DirEntrySize {
-		dirEntryRecordBytes := dirEntriesBytes[i : i+constants.DirEntrySize]
-		dirEntry := storage.DirEntry{}
-		err = dirEntry.Decode(dirEntryRecordBytes)
+
+	err = fs.removeDirEntry(&dirEntriesBytes, file.inode)
+	if err != nil {
+		return err
+	}
+
+	err = fs.backend.Truncate(node.inode, uint64(len(dirEntriesBytes)))
+	if err != nil {
+		return mapErr(err)
+	}
+
+	if len(dirEntriesBytes) > 0 {
+		_, err = fs.backend.WriteAt(node.inode, 0, dirEntriesBytes)
 		if err != nil {
 			return mapErr(err)
-		}
-		if dirEntry.Inode == file.inode {
-			// slice out the entry by shifting subsequent entries left
-			copy(dirEntriesBytes[i:], dirEntriesBytes[i+constants.DirEntrySize:])
-			dirEntriesBytes = dirEntriesBytes[:len(dirEntriesBytes)-constants.DirEntrySize]
-
-			// shrink the directory file to remove the last entry
-			err = fs.backend.Truncate(node.inode, uint64(len(dirEntriesBytes)))
-			if err != nil {
-				return mapErr(err)
-			}
-
-			_, err = fs.backend.WriteAt(node.inode, 0, dirEntriesBytes)
-			if err != nil {
-				return mapErr(err)
-			}
-			break
 		}
 	}
 
@@ -967,29 +979,21 @@ func (fs *FS) RemoveDir(node *Node, name string) error {
 	if err != nil {
 		return mapErr(err)
 	}
-	for i := 0; i < len(dirEntriesBytes); i += constants.DirEntrySize {
-		dirEntryRecordBytes := dirEntriesBytes[i : i+constants.DirEntrySize]
-		dirEntry := storage.DirEntry{}
-		err = dirEntry.Decode(dirEntryRecordBytes)
+
+	err = fs.removeDirEntry(&dirEntriesBytes, dir.inode)
+	if err != nil {
+		return err
+	}
+
+	err = fs.backend.Truncate(node.inode, uint64(len(dirEntriesBytes)))
+	if err != nil {
+		return mapErr(err)
+	}
+
+	if len(dirEntriesBytes) > 0 {
+		_, err = fs.backend.WriteAt(node.inode, 0, dirEntriesBytes)
 		if err != nil {
 			return mapErr(err)
-		}
-		if dirEntry.Inode == dir.inode {
-			// slice out the entry by shifting subsequent entries left
-			copy(dirEntriesBytes[i:], dirEntriesBytes[i+constants.DirEntrySize:])
-			dirEntriesBytes = dirEntriesBytes[:len(dirEntriesBytes)-constants.DirEntrySize]
-
-			// shrink the directory file to remove the last entry
-			err = fs.backend.Truncate(node.inode, uint64(len(dirEntriesBytes)))
-			if err != nil {
-				return mapErr(err)
-			}
-
-			_, err = fs.backend.WriteAt(node.inode, 0, dirEntriesBytes)
-			if err != nil {
-				return mapErr(err)
-			}
-			break
 		}
 	}
 
@@ -1021,6 +1025,13 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
+	if oldDir.isDead {
+		return ErrNotFound
+	}
+	if newDir.isDead {
+		return ErrNotFound
+	}
+
 	isDir, err := fs.IsDir(oldDir)
 	if err != nil {
 		return mapErr(err)
@@ -1030,10 +1041,6 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 		return ErrNotDir
 	}
 
-	if oldDir.isDead {
-		return ErrNotFound
-	}
-
 	isDir, err = fs.IsDir(newDir)
 	if err != nil {
 		return mapErr(err)
@@ -1041,10 +1048,6 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 
 	if !isDir {
 		return ErrNotDir
-	}
-
-	if newDir.isDead {
-		return ErrNotFound
 	}
 
 	srcNode, ok := oldDir.children[oldName]
@@ -1069,6 +1072,8 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 		}
 	}
 
+	var replacedInode uint64
+
 	// handle existing destination
 	if destNode, ok := newDir.children[newName]; ok {
 		destIsDir, err := fs.IsDir(destNode)
@@ -1088,6 +1093,8 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 		if destIsDir && len(destNode.children) > 0 {
 			return ErrNotEmpty
 		}
+
+		replacedInode = destNode.inode
 		destNode.isDead = true // mark displaced node as gone
 	}
 
@@ -1095,8 +1102,84 @@ func (fs *FS) Rename(oldDir *Node, oldName string, newDir *Node, newName string)
 	delete(oldDir.children, oldName)
 	srcNode.parent = newDir
 
+	// update oldDir entries
+	info, err := fs.backend.Stat(oldDir.inode)
+	if err != nil {
+		return mapErr(err)
+	}
+
+	dirEntriesBytes := make([]byte, info.Size)
+	_, err = fs.backend.ReadAt(oldDir.inode, 0, dirEntriesBytes)
+	if err != nil {
+		return mapErr(err)
+	}
+
+	if err := fs.removeDirEntry(&dirEntriesBytes, srcNode.inode); err != nil {
+		return err
+	}
+
+	if oldDir == newDir && replacedInode != 0 {
+		if err := fs.removeDirEntry(&dirEntriesBytes, replacedInode); err != nil {
+			return err
+		}
+	}
+
+	if oldDir == newDir {
+		if err := fs.appendDirEntry(&dirEntriesBytes, newName, srcNode.inode); err != nil {
+			return err
+		}
+	}
+
+	err = fs.backend.Truncate(oldDir.inode, uint64(len(dirEntriesBytes)))
+	if err != nil {
+		return mapErr(err)
+	}
+
+	if len(dirEntriesBytes) > 0 {
+		_, err = fs.backend.WriteAt(oldDir.inode, 0, dirEntriesBytes)
+		if err != nil {
+			return mapErr(err)
+		}
+	}
+
+	// update newDir entries
+	if newDir != oldDir {
+		info, err = fs.backend.Stat(newDir.inode)
+		if err != nil {
+			return mapErr(err)
+		}
+
+		newDirEntriesBytes := make([]byte, info.Size)
+		_, err = fs.backend.ReadAt(newDir.inode, 0, newDirEntriesBytes)
+		if err != nil {
+			return mapErr(err)
+		}
+
+		if replacedInode != 0 {
+			if err := fs.removeDirEntry(&newDirEntriesBytes, replacedInode); err != nil {
+				return err
+			}
+		}
+
+		if err := fs.appendDirEntry(&newDirEntriesBytes, newName, srcNode.inode); err != nil {
+			return err
+		}
+
+		err = fs.backend.Truncate(newDir.inode, uint64(len(newDirEntriesBytes)))
+		if err != nil {
+			return mapErr(err)
+		}
+
+		if len(newDirEntriesBytes) > 0 {
+			_, err = fs.backend.WriteAt(newDir.inode, 0, newDirEntriesBytes)
+			if err != nil {
+				return mapErr(err)
+			}
+		}
+	}
+
 	// update file ctime
-	info, err := fs.backend.Stat(srcNode.inode)
+	info, err = fs.backend.Stat(srcNode.inode)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -1209,6 +1292,49 @@ func (fs *FS) isDescendant(n *Node, m *Node) (bool, error) {
 	}
 
 	return found, nil
+}
+
+// appendDirEntry appends a new directory entry to the entries slice.
+//
+// Params:
+//   - entries: a pointer to the slice of directory entries
+//   - name: the name of the new entry
+//   - inode: the inode number of the new entry
+func (fs *FS) appendDirEntry(entries *[]byte, name string, inode uint64) error {
+	dirEntry := storage.DirEntry{}
+	copy(dirEntry.Name[:], name)
+	dirEntry.Inode = inode
+
+	dirEntryRecordBytes := make([]byte, constants.DirEntrySize)
+	if err := dirEntry.Encode(dirEntryRecordBytes); err != nil {
+		return mapErr(err)
+	}
+
+	*entries = append(*entries, dirEntryRecordBytes...)
+	return nil
+}
+
+// removeDirEntry removes a directory entry with the specified inode from the entries slice.
+//
+// Params:
+//   - entries: a pointer to the slice of directory entries
+//   - inode: the inode number of the entry to remove
+func (fs *FS) removeDirEntry(entries *[]byte, inode uint64) error {
+	for i := 0; i < len(*entries); i += constants.DirEntrySize {
+		dirEntryRecordBytes := (*entries)[i : i+constants.DirEntrySize]
+		dirEntry := storage.DirEntry{}
+		if err := dirEntry.Decode(dirEntryRecordBytes); err != nil {
+			return mapErr(err)
+		}
+
+		if dirEntry.Inode == inode {
+			copy((*entries)[i:], (*entries)[i+constants.DirEntrySize:])
+			*entries = (*entries)[:len(*entries)-constants.DirEntrySize]
+			break
+		}
+	}
+
+	return nil
 }
 
 // mapErr maps storage-layer errors into core-layer errors.
