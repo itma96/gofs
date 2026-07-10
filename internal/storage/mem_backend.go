@@ -22,7 +22,7 @@ type entry struct {
 type MemBackend struct {
 	entries  map[uint64]*entry // maps inode numbers to their corresponding entries
 	inodeMap map[uint64]bool   // tracks allocated inodes
-	mu       sync.Mutex
+	mu       sync.RWMutex
 }
 
 var _ Backend = (*MemBackend)(nil)
@@ -32,7 +32,7 @@ func NewMemBackend() (*MemBackend, error) {
 	mb := &MemBackend{
 		entries:  make(map[uint64]*entry),
 		inodeMap: make(map[uint64]bool),
-		mu:       sync.Mutex{},
+		mu:       sync.RWMutex{},
 	}
 
 	mb.inodeMap[0] = true // reserve inode 0 for the root directory
@@ -87,6 +87,8 @@ func (mb *MemBackend) FreeInode(ino uint64) error {
 
 // Implements [Backend.Stat]
 func (mb *MemBackend) Stat(ino uint64) (InodeInfo, error) {
+	mb.mu.RLock()
+	defer mb.mu.RUnlock()
 	if mb.inodeMap[ino] == false {
 		return InodeInfo{}, fmt.Errorf("[storage.MemBackend] %w: inode %d", ErrInodeNotAllocated, ino)
 	}

@@ -59,7 +59,7 @@ func TestBlockBackend_Open_Format(t *testing.T) {
 
 	// On a virgin filesystem the root inode is not yet allocated — core's
 	// Open() creates it on first mount. The reopened inode bitmap must agree.
-	if _, err := blk.Stat(storage.RootInodeNumber); !errors.Is(err, storage.ErrInodeNotAllocated) {
+	if _, err := blk.Stat(constants.RootInodeNumber); !errors.Is(err, storage.ErrInodeNotAllocated) {
 		t.Errorf("Stat(root) on virgin fs: got %v, want ErrInodeNotAllocated", err)
 	}
 }

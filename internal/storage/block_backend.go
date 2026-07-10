@@ -14,12 +14,6 @@ import (
 // that uses a block device as its storage medium. Implements the [Backend] interface.
 // ---------------------------------------------------------------------------
 
-const (
-	superBlockStart  = 0
-	blockBitmapStart = 1
-	RootInodeNumber  = 1
-)
-
 type BlockBackend struct {
 	device     BlockDevice
 	layout     Layout
@@ -27,7 +21,7 @@ type BlockBackend struct {
 	inodeMap   Bitmap
 	blockMap   Bitmap
 	inodes     []Inode
-	mu         sync.Mutex
+	mu         sync.RWMutex
 }
 
 var _ Backend = (*BlockBackend)(nil)
@@ -35,7 +29,7 @@ var _ Backend = (*BlockBackend)(nil)
 func NewBlkBackend(device BlockDevice, format bool) (*BlockBackend, error) {
 	blk := BlockBackend{}
 
-	blk.mu = sync.Mutex{}
+	blk.mu = sync.RWMutex{}
 
 	if format {
 		totalBlocks := device.NumBlocks()
@@ -45,14 +39,14 @@ func NewBlkBackend(device BlockDevice, format bool) (*BlockBackend, error) {
 		layout := Layout{
 			totalBlocks:      totalBlocks,
 			inodeCount:       constants.InodeCount,
-			superBlockStart:  superBlockStart,
-			blockBitmapStart: blockBitmapStart,
+			superBlockStart:  constants.SuperblockStart,
+			blockBitmapStart: constants.BlockBitmapStart,
 			blockBitmapSize:  uint32(blockBitmapBlocks),
-			inodeBitmapStart: blockBitmapStart + uint32(blockBitmapBlocks),
+			inodeBitmapStart: constants.BlockBitmapStart + uint32(blockBitmapBlocks),
 			inodeBitmapSize:  uint32(inodeBitmapBlocks),
-			inodeTableStart:  blockBitmapStart + uint32(blockBitmapBlocks) + uint32(inodeBitmapBlocks),
+			inodeTableStart:  constants.BlockBitmapStart + uint32(blockBitmapBlocks) + uint32(inodeBitmapBlocks),
 			inodeTableSize:   uint32(inodeTableBlocks),
-			dataStart:        blockBitmapStart + uint32(blockBitmapBlocks) + uint32(inodeBitmapBlocks) + uint32(inodeTableBlocks),
+			dataStart:        constants.BlockBitmapStart + uint32(blockBitmapBlocks) + uint32(inodeBitmapBlocks) + uint32(inodeTableBlocks),
 		}
 
 		err := blk.formatDevice(device, layout)
@@ -258,6 +252,8 @@ func (blkBackend *BlockBackend) FreeInode(ino uint64) error {
 
 // Stat implements [Backend.Stat].
 func (blkBackend *BlockBackend) Stat(ino uint64) (InodeInfo, error) {
+	blkBackend.mu.RLock()
+	defer blkBackend.mu.RUnlock()
 	if !blkBackend.inodeMap.IsSet(ino) {
 		return InodeInfo{}, ErrInodeNotAllocated
 	}
@@ -648,7 +644,7 @@ func (blkBackend *BlockBackend) formatDevice(device BlockDevice, layout Layout) 
 		freeBlocks:       layout.totalBlocks - uint64(layout.dataStart), // free blocks in the data region
 		inodeCount:       uint32(constants.InodeCount),
 		freeInodes:       uint32(constants.InodeCount) - 1,
-		rootInode:        RootInodeNumber, // root inode will be allocated later
+		rootInode:        constants.RootInodeNumber, // root inode will be allocated later
 		blockBitmapStart: layout.blockBitmapStart,
 		inodeBitmapStart: layout.inodeBitmapStart,
 		inodeTableStart:  layout.inodeTableStart,
@@ -780,8 +776,8 @@ func (blkBackend *BlockBackend) openDevice(device BlockDevice) error {
 	layout := Layout{
 		totalBlocks:      super.totalBlocks,
 		inodeCount:       super.inodeCount,
-		superBlockStart:  superBlockStart,
-		blockBitmapStart: blockBitmapStart,
+		superBlockStart:  constants.SuperblockStart,
+		blockBitmapStart: constants.BlockBitmapStart,
 		blockBitmapSize:  uint32(blockBitmapSize),
 		inodeBitmapStart: super.inodeBitmapStart,
 		inodeBitmapSize:  uint32(inodeBitmapSize),
